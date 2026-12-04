@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Shimaku</string>
+    <string name="nav_saved_words">Saved Words</string>
+    <string name="nav_settings">Settings</string>
+    <string name="nav_back">Navigate back</string>
+</resources>

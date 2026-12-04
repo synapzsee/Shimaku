@@ -1,0 +1,6 @@
+{
+  "name": "Shimaku",
+  "description": "Free offline-capable language-learning video player with YouTube and local subtitle extraction, morphological tokenization, three-tier cached translation, FTS4 dictionaries, and voice shadowing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
