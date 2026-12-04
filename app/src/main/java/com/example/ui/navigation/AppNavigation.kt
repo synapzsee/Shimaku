@@ -1,6 +1,11 @@
 package com.example.ui.navigation
 
 import android.app.Application
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -44,6 +49,9 @@ import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.PlayerScreen
 import com.example.ui.screens.SavedWordsScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.theme.BlurredIconSwap
+import com.example.ui.theme.LocalReduceMotion
+import com.example.ui.theme.ShimakuMotion
 import com.example.ui.viewmodel.HomeViewModel
 import com.example.ui.viewmodel.PlayerViewModel
 import com.example.ui.viewmodel.SavedWordsViewModel
@@ -97,6 +105,7 @@ fun ShimakuNavHost(
 ) {
     val navController = rememberNavController()
     val appContext = LocalContext.current.applicationContext as Application
+    val reduceMotion = LocalReduceMotion.current
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = navBackStackEntry?.destination
     val previousDestination = navController.previousBackStackEntry?.destination
@@ -174,7 +183,33 @@ fun ShimakuNavHost(
             NavHost(
                 navController = navController,
                 startDestination = HomeRoute,
-                modifier = hostModifier
+                modifier = hostModifier,
+                enterTransition = {
+                    if (reduceMotion) {
+                        fadeIn(tween(1))
+                    } else {
+                        fadeIn(ShimakuMotion.enterTween()) + scaleIn(
+                            initialScale = 0.985f,
+                            animationSpec = ShimakuMotion.enterTween()
+                        )
+                    }
+                },
+                exitTransition = {
+                    if (reduceMotion) fadeOut(tween(1)) else fadeOut(ShimakuMotion.exitTween())
+                },
+                popEnterTransition = {
+                    if (reduceMotion) fadeIn(tween(1)) else fadeIn(ShimakuMotion.enterTween())
+                },
+                popExitTransition = {
+                    if (reduceMotion) {
+                        fadeOut(tween(1))
+                    } else {
+                        fadeOut(ShimakuMotion.exitTween()) + scaleOut(
+                            targetScale = 0.985f,
+                            animationSpec = ShimakuMotion.exitTween()
+                        )
+                    }
+                }
             ) {
                 composable<HomeRoute> {
                     val homeVm: HomeViewModel = viewModel(
@@ -226,7 +261,8 @@ fun ShimakuNavHost(
                             container.dictionaryRepository,
                             container.vocabularyRepository,
                             container.preferencesRepository,
-                            container.voskTranscriber
+                            container.voskTranscriber,
+                            container.ttsAudioPrepManager
                         )
                     )
                     PlayerScreen(
@@ -253,7 +289,8 @@ fun ShimakuNavHost(
                             container.dictionaryRepository,
                             container.vocabularyRepository,
                             container.preferencesRepository,
-                            container.voskTranscriber
+                            container.voskTranscriber,
+                            container.ttsAudioPrepManager
                         )
                     )
                     PlayerScreen(
@@ -281,7 +318,8 @@ fun ShimakuNavHost(
                             container.dictionaryRepository,
                             container.vocabularyRepository,
                             container.preferencesRepository,
-                            container.voskTranscriber
+                            container.voskTranscriber,
+                            container.ttsAudioPrepManager
                         )
                     )
                     PlayerScreen(
@@ -339,10 +377,12 @@ fun ShimakuNavHost(
                                 selected = selected,
                                 onClick = { navigateTopLevel(dest.route) },
                                 icon = {
-                                    Icon(
-                                        imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                                        contentDescription = dest.label
-                                    )
+                                    BlurredIconSwap(targetState = selected) { active ->
+                                        Icon(
+                                            imageVector = if (active) dest.selectedIcon else dest.unselectedIcon,
+                                            contentDescription = dest.label
+                                        )
+                                    }
                                 },
                                 label = { Text(dest.label) },
                                 modifier = Modifier.testTag(dest.testTag)
@@ -374,10 +414,12 @@ fun ShimakuNavHost(
                                     selected = selected,
                                     onClick = { navigateTopLevel(dest.route) },
                                     icon = {
-                                        Icon(
-                                            imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                                            contentDescription = dest.label
-                                        )
+                                        BlurredIconSwap(targetState = selected) { active ->
+                                            Icon(
+                                                imageVector = if (active) dest.selectedIcon else dest.unselectedIcon,
+                                                contentDescription = dest.label
+                                            )
+                                        }
                                     },
                                     label = { Text(dest.label) },
                                     modifier = Modifier.testTag(dest.testTag)

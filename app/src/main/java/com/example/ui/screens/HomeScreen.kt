@@ -5,10 +5,10 @@ import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -55,7 +56,6 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -82,6 +82,9 @@ import com.example.data.local.entity.VideoHistoryEntity
 import com.example.data.media.SampleVideoItem
 import com.example.domain.model.StudyLanguage
 import com.example.domain.model.VideoSource
+import com.example.ui.theme.rubberBandOverscroll
+import com.example.ui.theme.staggeredRowReveal
+import com.example.ui.theme.tactilePressScale
 import com.example.ui.viewmodel.HomeViewModel
 import com.example.util.formatTimestampMs
 import kotlinx.coroutines.launch
@@ -133,7 +136,7 @@ fun HomeScreen(
             title = { Text("Attach Subtitle File?") },
             text = {
                 Text(
-                    "Selected \"${uiState.pendingLocalVideoTitle.orEmpty()}\". Pair an .srt or .vtt file for instant study, or open directly to use offline Vosk speech recognition."
+                    "Selected \"${uiState.pendingLocalVideoTitle.orEmpty()}\". Pair an .srt or .vtt file for instant study, or open directly to transcribe speech offline with Vosk."
                 )
             },
             confirmButton = {
@@ -222,11 +225,11 @@ fun HomeScreen(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
-                    .widthIn(max = 640.dp),
+                    .widthIn(max = 640.dp)
+                    .rubberBandOverscroll(),
                 contentPadding = PaddingValues(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
-                // Continue Studying Resume Card when history exists (Recognition over Recall)
                 val latestVideo = recentVideos.firstOrNull()
                 if (latestVideo != null) {
                     item {
@@ -238,7 +241,6 @@ fun HomeScreen(
                     }
                 }
 
-                // Video Input Hub
                 item {
                     Column(
                         modifier = Modifier
@@ -256,10 +258,6 @@ fun HomeScreen(
                             shape = RoundedCornerShape(20.dp),
                             colors = CardDefaults.cardColors(
                                 containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                            ),
-                            border = BorderStroke(
-                                0.5.dp,
-                                MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
                             )
                         ) {
                             Column(
@@ -317,11 +315,14 @@ fun HomeScreen(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
+                                    val openInteraction = remember { MutableInteractionSource() }
                                     FilledTonalButton(
                                         onClick = { viewModel.buildYouTubeSource()?.let(onOpenVideo) },
+                                        interactionSource = openInteraction,
                                         modifier = Modifier
                                             .weight(1f)
                                             .height(48.dp)
+                                            .tactilePressScale(openInteraction)
                                             .testTag("open_youtube_button")
                                     ) {
                                         Icon(Icons.Rounded.SmartDisplay, contentDescription = null)
@@ -329,13 +330,16 @@ fun HomeScreen(
                                         Text("Open Link")
                                     }
 
+                                    val localInteraction = remember { MutableInteractionSource() }
                                     OutlinedButton(
                                         onClick = {
                                             pickVideoLauncher.launch(arrayOf("video/*"))
                                         },
+                                        interactionSource = localInteraction,
                                         modifier = Modifier
                                             .weight(1f)
                                             .height(48.dp)
+                                            .tactilePressScale(localInteraction)
                                             .testTag("pick_local_video_button")
                                     ) {
                                         Icon(Icons.Rounded.VideoFile, contentDescription = null)
@@ -348,7 +352,6 @@ fun HomeScreen(
                     }
                 }
 
-                // Sample Videos Carousel
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
@@ -372,7 +375,6 @@ fun HomeScreen(
                     }
                 }
 
-                // Earlier Sessions / Empty Recent State
                 val earlierVideos = if (recentVideos.size > 1) recentVideos.drop(1) else emptyList()
                 if (recentVideos.isEmpty()) {
                     item {
@@ -410,12 +412,12 @@ fun HomeScreen(
                                         .clip(RoundedCornerShape(14.dp))
                                 )
                                 Text(
-                                    text = "Pick a sample above or paste a link",
+                                    text = "No videos opened yet",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "Videos you study appear here with saved playback progress.",
+                                    text = "Start a narrated sample above or paste a video link to save your place automatically.",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -431,12 +433,14 @@ fun HomeScreen(
                             modifier = Modifier.padding(horizontal = 16.dp)
                         )
                     }
-                    items(earlierVideos, key = { it.videoId }) { history ->
+                    itemsIndexed(earlierVideos, key = { _, h -> h.videoId }) { idx, history ->
                         RecentVideoCard(
                             item = history,
                             onClick = { onOpenVideo(historyToVideoSource(history)) },
                             onDelete = { deleteWithUndo(history) },
-                            modifier = Modifier.padding(horizontal = 16.dp)
+                            modifier = Modifier
+                                .padding(horizontal = 16.dp)
+                                .staggeredRowReveal(idx)
                         )
                     }
                 }
@@ -455,17 +459,23 @@ private fun ContinueStudyingCard(
     val progress = if (item.durationMs > 0L) {
         (item.lastPositionMs.toFloat() / item.durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
+    val cardInteraction = remember { MutableInteractionSource() }
+    val buttonInteraction = remember { MutableInteractionSource() }
 
     Card(
         modifier = modifier
             .fillMaxWidth()
+            .tactilePressScale(cardInteraction)
             .testTag("continue_studying_card")
-            .clickable(onClick = onResume),
+            .clickable(
+                interactionSource = cardInteraction,
+                indication = null,
+                onClick = onResume
+            ),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-        ),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+        )
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Column(
@@ -508,8 +518,10 @@ private fun ContinueStudyingCard(
                     )
                     Button(
                         onClick = onResume,
+                        interactionSource = buttonInteraction,
                         modifier = Modifier
                             .height(48.dp)
+                            .tactilePressScale(buttonInteraction)
                             .testTag("resume_last_video_button")
                     ) {
                         Icon(Icons.Rounded.PlayArrow, contentDescription = null)
@@ -544,18 +556,24 @@ private fun SampleVideoCard(
         StudyLanguage.FRENCH -> MaterialTheme.colorScheme.tertiary
         else -> MaterialTheme.colorScheme.primary
     }
+    val interactionSource = remember { MutableInteractionSource() }
+    val hasNumericDuration = sample.durationLabel.any { it.isDigit() }
 
     Card(
         modifier = Modifier
             .width(214.dp)
             .height(136.dp)
+            .tactilePressScale(interactionSource)
             .testTag("sample_video_card_${sample.id}")
-            .clickable(onClick = onClick),
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            ),
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainer
-        ),
-        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.38f))
+        )
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             Text(
@@ -579,20 +597,18 @@ private fun SampleVideoCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = accentColor.copy(alpha = 0.16f)
-                    ) {
-                        Text(
-                            text = sample.language.displayName,
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                            color = accentColor,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
+                    Text(
+                        text = sample.language.displayName,
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = accentColor
+                    )
                     Text(
                         text = sample.durationLabel,
-                        style = MaterialTheme.typography.labelSmall,
+                        style = if (hasNumericDuration) {
+                            MaterialTheme.typography.labelSmall
+                        } else {
+                            MaterialTheme.typography.labelMedium
+                        },
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
@@ -626,12 +642,18 @@ private fun RecentVideoCard(
     modifier: Modifier = Modifier
 ) {
     val langLabel = StudyLanguage.fromCode(item.detectedLang).displayName
+    val interactionSource = remember { MutableInteractionSource() }
 
     Card(
         modifier = modifier
             .fillMaxWidth()
+            .tactilePressScale(interactionSource)
             .testTag("history_card_${item.videoId}")
-            .clickable(onClick = onClick),
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            ),
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainer
@@ -678,7 +700,7 @@ private fun RecentVideoCard(
                     ) {
                         Text(
                             text = langLabel,
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary
                         )
                         if (item.lastPositionMs > 0L) {

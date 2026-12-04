@@ -2,7 +2,6 @@ package com.example.ui.viewmodel
 
 import android.content.Context
 import android.net.Uri
-import android.speech.tts.TextToSpeech
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -16,8 +15,10 @@ import com.example.data.media.ShadowingAudioManager
 import com.example.data.media.ShadowingState
 import com.example.data.media.TranscriptTokenizer
 import com.example.data.media.TranslationManager
+import com.example.data.media.TtsAudioPrepManager
 import com.example.data.media.VoskTranscriber
 import com.example.data.media.VoskUiState
+import com.example.data.media.WordTimingCalculator
 import com.example.data.preferences.LearningAidMode
 import com.example.data.preferences.UserPreferences
 import com.example.data.preferences.UserPreferencesRepository
@@ -25,6 +26,8 @@ import com.example.data.repository.DictionaryRepository
 import com.example.data.repository.VocabularyRepository
 import com.example.domain.model.DictionaryLookupResult
 import com.example.domain.model.PipelineStage
+import com.example.domain.model.PrepStepItem
+import com.example.domain.model.PrepStepKind
 import com.example.domain.model.StudyLanguage
 import com.example.domain.model.TranscriptSegment
 import com.example.domain.model.TranscriptToken
@@ -39,7 +42,6 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import java.util.Locale
 
 data class TokenInspectionState(
     val token: TranscriptToken,
@@ -55,9 +57,11 @@ data class PlayerUiState(
     val durationMs: Long = 0L,
     val isPlaying: Boolean = false,
     val activeSegmentIndex: Int = 0,
+    val activeTokenIndex: Int = -1,
     val inspectedToken: TokenInspectionState? = null,
     val pendingSeekMs: Long? = null,
     val requestedPlayState: Boolean? = null,
+    val missingTtsVoice: StudyLanguage? = null,
     val snackbarMessage: String? = null
 )
 
@@ -71,12 +75,11 @@ class PlayerViewModel(
     private val dictionaryRepository: DictionaryRepository,
     private val vocabularyRepository: VocabularyRepository,
     private val preferencesRepository: UserPreferencesRepository,
-    private val voskTranscriber: VoskTranscriber
+    private val voskTranscriber: VoskTranscriber,
+    private val ttsAudioPrepManager: TtsAudioPrepManager
 ) : ViewModel() {
 
     private val shadowingManager = ShadowingAudioManager(appContext)
-    private var textToSpeech: TextToSpeech? = null
-    private var ttsReady = false
 
     private val _uiState = MutableStateFlow(PlayerUiState())
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
@@ -108,12 +111,6 @@ class PlayerViewModel(
 
     private var lastPositionSavedAt = 0L
 
-    init {
-        textToSpeech = TextToSpeech(appContext) { status ->
-            ttsReady = status == TextToSpeech.SUCCESS
-        }
-    }
-
     fun loadVideo(source: VideoSource) {
         val current = _uiState.value.source
         if (current == source && _uiState.value.pipelineStage is PipelineStage.Ready) return
@@ -124,9 +121,15 @@ class PlayerViewModel(
             is VideoSource.Sample -> source.sampleId
         }
         currentVideoId.value = vid
+        val includeVoice = source is VideoSource.Sample
         _uiState.value = PlayerUiState(
             source = source,
-            pipelineStage = PipelineStage.Loading("Fetching captions...")
+            pipelineStage = PipelineStage.Loading(
+                message = "Loading captions",
+                steps = buildSteps(PrepStepKind.CAPTIONS, includeVoice),
+                progress = 0.08f,
+                detail = "Reading subtitle track"
+            )
         )
 
         viewModelScope.launch {
@@ -134,7 +137,39 @@ class PlayerViewModel(
         }
     }
 
-    private suspend fun runCaptionPipeline(source: VideoSource, overrideCues: List<RawCue>? = null, overrideLang: StudyLanguage? = null) {
+    fun reloadCurrentVideo() {
+        val src = _uiState.value.source ?: return
+        _uiState.value = _uiState.value.copy(pipelineStage = PipelineStage.Idle)
+        loadVideo(src)
+    }
+
+    private fun buildSteps(activeKind: PrepStepKind, includeVoice: Boolean): List<PrepStepItem> {
+        val defs = buildList {
+            add(PrepStepKind.CAPTIONS to "Load captions")
+            add(PrepStepKind.LANGUAGE to "Identify language")
+            add(PrepStepKind.TRANSLATION to "Prepare translations")
+            add(PrepStepKind.TOKENIZATION to "Map word tokens")
+            if (includeVoice) {
+                add(PrepStepKind.VOICE_AUDIO to "Prepare voice audio")
+            }
+        }
+        val activeIdx = defs.indexOfFirst { it.first == activeKind }.coerceAtLeast(0)
+        return defs.mapIndexed { idx, (kind, label) ->
+            PrepStepItem(
+                kind = kind,
+                label = label,
+                isDone = idx < activeIdx,
+                isCurrent = idx == activeIdx
+            )
+        }
+    }
+
+    private suspend fun runCaptionPipeline(
+        source: VideoSource,
+        overrideCues: List<RawCue>? = null,
+        overrideLang: StudyLanguage? = null
+    ) {
+        val includeVoice = source is VideoSource.Sample
         runCatching {
             val videoId: String
             var title: String
@@ -182,7 +217,7 @@ class PlayerViewModel(
                 is VideoSource.Sample -> {
                     videoId = source.sampleId
                     val sample = com.example.data.media.SampleVideoCatalog.findById(source.sampleId)
-                        ?: error("Sample lesson not found.")
+                        ?: error("Lesson was not found in the sample library.")
                     title = sample.title
                     cues = overrideCues ?: sample.cues
                     englishCues = sample.englishCues
@@ -195,9 +230,9 @@ class PlayerViewModel(
                 _uiState.value = _uiState.value.copy(
                     pipelineStage = PipelineStage.NeedsOfflineStt(
                         reason = if (source is VideoSource.Local) {
-                            "No subtitle file was paired with this video. Attach an .srt/.vtt file or transcribe speech offline with Vosk."
+                            "No subtitle file is attached to this video yet. Pick an .srt or .vtt file, or transcribe speech offline with Vosk."
                         } else {
-                            "This YouTube video has no accessible captions."
+                            "This YouTube video has no accessible subtitle tracks."
                         },
                         language = hintLang
                     )
@@ -206,7 +241,12 @@ class PlayerViewModel(
             }
 
             _uiState.value = _uiState.value.copy(
-                pipelineStage = PipelineStage.Loading("Detecting language...")
+                pipelineStage = PipelineStage.Loading(
+                    message = "Identifying language",
+                    steps = buildSteps(PrepStepKind.LANGUAGE, includeVoice),
+                    progress = 0.22f,
+                    detail = "${cues.size} caption lines found"
+                )
             )
             val sampleText = cues.take(15).joinToString(" ") { it.text }
             val detectedLanguage = overrideLang ?: languageDetector.detectLanguage(sampleText, trackHint)
@@ -219,14 +259,27 @@ class PlayerViewModel(
                 englishTrackCues = englishCues,
                 preferOnlineTier = preferOnline,
                 onStatusUpdate = { msg ->
-                    _uiState.value = _uiState.value.copy(pipelineStage = PipelineStage.Loading(msg))
+                    _uiState.value = _uiState.value.copy(
+                        pipelineStage = PipelineStage.Loading(
+                            message = "Preparing translations",
+                            steps = buildSteps(PrepStepKind.TRANSLATION, includeVoice),
+                            progress = 0.42f,
+                            detail = msg
+                        )
+                    )
                 }
             )
 
             _uiState.value = _uiState.value.copy(
-                pipelineStage = PipelineStage.Loading("Tokenizing...")
+                pipelineStage = PipelineStage.Loading(
+                    message = "Mapping word tokens",
+                    steps = buildSteps(PrepStepKind.TOKENIZATION, includeVoice),
+                    progress = if (includeVoice) 0.56f else 0.85f,
+                    detail = "Splitting ${detectedLanguage.displayName} words and readings"
+                )
             )
-            val segments = cues.mapIndexed { idx, cue ->
+
+            val baseSegments = cues.mapIndexed { idx, cue ->
                 val tokens = transcriptTokenizer.tokenize(cue.text, detectedLanguage)
                 val tr = translations.getOrNull(idx)
                 TranscriptSegment(
@@ -240,6 +293,68 @@ class PlayerViewModel(
                 )
             }
 
+            var finalSegments = baseSegments.map { seg ->
+                WordTimingCalculator.assignProportionalTimings(seg, detectedLanguage)
+            }
+            var syncedAudioPath: String? = null
+            var missingTtsVoice: StudyLanguage? = null
+
+            if (source is VideoSource.Sample) {
+                val totalLines = cues.size
+                _uiState.value = _uiState.value.copy(
+                    pipelineStage = PipelineStage.Loading(
+                        message = "Preparing voice audio",
+                        steps = buildSteps(PrepStepKind.VOICE_AUDIO, true),
+                        progress = 0.60f,
+                        detail = "Synthesizing line 0 of $totalLines"
+                    )
+                )
+
+                val prepResult = ttsAudioPrepManager.prepareLessonAudio(
+                    lessonId = videoId,
+                    language = detectedLanguage,
+                    lines = cues.map { it.text },
+                    onLineProgress = { done, total ->
+                        val frac = 0.60f + (0.38f * (done.toFloat() / total.coerceAtLeast(1)))
+                        _uiState.value = _uiState.value.copy(
+                            pipelineStage = PipelineStage.Loading(
+                                message = "Preparing voice audio",
+                                steps = buildSteps(PrepStepKind.VOICE_AUDIO, true),
+                                progress = frac.coerceIn(0f, 0.98f),
+                                detail = "Line $done of $total ready"
+                            )
+                        )
+                    }
+                )
+
+                syncedAudioPath = prepResult.syncedAudioPath
+                missingTtsVoice = prepResult.missingVoiceLanguage
+
+                if (syncedAudioPath != null && prepResult.lineInfos.size == baseSegments.size) {
+                    var cursor = 0L
+                    finalSegments = baseSegments.mapIndexed { idx, seg ->
+                        val info = prepResult.lineInfos[idx]
+                        val lineStart = cursor
+                        val lineEnd = cursor + info.durationMs
+                        val timedTokens = WordTimingCalculator.assignTimedTokensForLine(
+                            tokens = seg.tokens,
+                            segmentStartMs = lineStart,
+                            speechStartOffsetMs = info.speechStartMs,
+                            speechEndOffsetMs = info.speechEndMs,
+                            language = detectedLanguage
+                        )
+                        cursor = lineEnd + TtsAudioPrepManager.GAP_BETWEEN_LINES_MS
+                        seg.copy(
+                            startMs = lineStart,
+                            endMs = lineEnd,
+                            tokens = timedTokens,
+                            audioPath = syncedAudioPath
+                        )
+                    }
+                }
+            }
+
+            val totalDurationMs = finalSegments.lastOrNull()?.endMs ?: 0L
             val historyEntry = VideoHistoryEntity(
                 videoId = videoId,
                 title = title,
@@ -256,22 +371,32 @@ class PlayerViewModel(
                 subtitleUri = (source as? VideoSource.Local)?.subtitleUri,
                 detectedLang = detectedLanguage.code,
                 lastPositionMs = vocabularyRepository.getHistoryItem(videoId)?.lastPositionMs ?: 0L,
-                durationMs = segments.lastOrNull()?.endMs ?: 0L
+                durationMs = totalDurationMs
             )
             vocabularyRepository.upsertVideoHistory(historyEntry)
 
+            val firstTokenIdx = finalSegments.firstOrNull()?.let {
+                WordTimingCalculator.findActiveTokenIndex(it.tokens, it.startMs)
+            } ?: -1
+
             _uiState.value = _uiState.value.copy(
-                durationMs = segments.lastOrNull()?.endMs ?: 0L,
+                durationMs = totalDurationMs,
+                activeSegmentIndex = 0,
+                activeTokenIndex = firstTokenIdx,
+                missingTtsVoice = missingTtsVoice,
+                requestedPlayState = if (source is VideoSource.Sample) true else null,
                 pipelineStage = PipelineStage.Ready(
                     title = title,
                     language = detectedLanguage,
-                    segments = segments
+                    segments = finalSegments,
+                    syncedAudioPath = syncedAudioPath,
+                    missingTtsVoice = missingTtsVoice
                 )
             )
         }.onFailure { err ->
             _uiState.value = _uiState.value.copy(
                 pipelineStage = PipelineStage.Error(
-                    err.message ?: "Could not load captions for this video."
+                    err.message ?: "We could not load captions for this video. Check your connection or attach a local subtitle file."
                 )
             )
         }
@@ -282,7 +407,12 @@ class PlayerViewModel(
         val updated = current.copy(subtitleUri = uri.toString())
         _uiState.value = _uiState.value.copy(
             source = updated,
-            pipelineStage = PipelineStage.Loading("Parsing subtitle file...")
+            pipelineStage = PipelineStage.Loading(
+                message = "Reading subtitle file",
+                steps = buildSteps(PrepStepKind.CAPTIONS, false),
+                progress = 0.1f,
+                detail = "Parsing timestamps and text"
+            )
         )
         viewModelScope.launch {
             runCaptionPipeline(updated)
@@ -293,7 +423,12 @@ class PlayerViewModel(
         val localSource = _uiState.value.source as? VideoSource.Local ?: return
         viewModelScope.launch {
             _uiState.value = _uiState.value.copy(
-                pipelineStage = PipelineStage.Loading("Preparing Vosk ${language.displayName} model...")
+                pipelineStage = PipelineStage.Loading(
+                    message = "Preparing Vosk ${language.displayName} model",
+                    steps = buildSteps(PrepStepKind.CAPTIONS, false),
+                    progress = 0.15f,
+                    detail = "Checking offline speech model"
+                )
             )
             runCatching {
                 if (language !in voskTranscriber.state.value.installedLanguages) {
@@ -304,18 +439,23 @@ class PlayerViewModel(
                     language = language,
                     onStatus = { msg ->
                         _uiState.value = _uiState.value.copy(
-                            pipelineStage = PipelineStage.Loading(msg)
+                            pipelineStage = PipelineStage.Loading(
+                                message = "Transcribing audio offline",
+                                steps = buildSteps(PrepStepKind.CAPTIONS, false),
+                                progress = 0.35f,
+                                detail = msg
+                            )
                         )
                     }
                 )
                 if (cues.isEmpty()) {
-                    error("No speech detected in the local audio track.")
+                    error("No spoken dialogue was detected in the video audio track.")
                 }
                 runCaptionPipeline(localSource, overrideCues = cues, overrideLang = language)
             }.onFailure { err ->
                 _uiState.value = _uiState.value.copy(
                     pipelineStage = PipelineStage.NeedsOfflineStt(
-                        reason = err.message ?: "Offline transcription failed.",
+                        reason = err.message ?: "Offline transcription could not finish. Try another spoken language or attach an .srt file.",
                         language = language
                     )
                 )
@@ -325,15 +465,26 @@ class PlayerViewModel(
 
     fun onPlaybackProgress(positionMs: Long, durationMs: Long, isPlaying: Boolean) {
         val ready = _uiState.value.pipelineStage as? PipelineStage.Ready
+        val offsetMs = preferences.value.captionSyncOffsetMs.toLong()
+        val adjustedPos = (positionMs + offsetMs).coerceAtLeast(0L)
+
         val activeIdx = if (ready != null && ready.segments.isNotEmpty()) {
-            findActiveSegmentIndex(ready.segments, positionMs)
+            findActiveSegmentIndex(ready.segments, adjustedPos)
         } else 0
+
+        val activeSeg = ready?.segments?.getOrNull(activeIdx)
+        val activeTokenIdx = if (activeSeg != null && adjustedPos in activeSeg.startMs..activeSeg.endMs) {
+            WordTimingCalculator.findActiveTokenIndex(activeSeg.tokens, adjustedPos)
+        } else {
+            -1
+        }
 
         _uiState.value = _uiState.value.copy(
             currentPositionMs = positionMs,
             durationMs = if (durationMs > 0L) durationMs else _uiState.value.durationMs,
             isPlaying = isPlaying,
-            activeSegmentIndex = activeIdx
+            activeSegmentIndex = activeIdx,
+            activeTokenIndex = activeTokenIdx
         )
 
         val now = System.currentTimeMillis()
@@ -357,8 +508,10 @@ class PlayerViewModel(
         val ready = _uiState.value.pipelineStage as? PipelineStage.Ready ?: return
         val clamped = index.coerceIn(0, ready.segments.lastIndex.coerceAtLeast(0))
         val target = ready.segments.getOrNull(clamped) ?: return
+        val tokenIdx = WordTimingCalculator.findActiveTokenIndex(target.tokens, target.startMs)
         _uiState.value = _uiState.value.copy(
             activeSegmentIndex = clamped,
+            activeTokenIndex = tokenIdx,
             pendingSeekMs = target.startMs,
             currentPositionMs = target.startMs
         )
@@ -373,9 +526,20 @@ class PlayerViewModel(
     }
 
     fun seekToPosition(positionMs: Long) {
+        val ready = _uiState.value.pipelineStage as? PipelineStage.Ready
+        val clamped = positionMs.coerceAtLeast(0L)
+        val activeIdx = if (ready != null && ready.segments.isNotEmpty()) {
+            findActiveSegmentIndex(ready.segments, clamped)
+        } else 0
+        val tokenIdx = ready?.segments?.getOrNull(activeIdx)?.let {
+            WordTimingCalculator.findActiveTokenIndex(it.tokens, clamped)
+        } ?: -1
+
         _uiState.value = _uiState.value.copy(
-            pendingSeekMs = positionMs.coerceAtLeast(0L),
-            currentPositionMs = positionMs.coerceAtLeast(0L)
+            pendingSeekMs = clamped,
+            currentPositionMs = clamped,
+            activeSegmentIndex = activeIdx,
+            activeTokenIndex = tokenIdx
         )
     }
 
@@ -396,10 +560,23 @@ class PlayerViewModel(
     fun replayCurrentSegment() {
         val ready = _uiState.value.pipelineStage as? PipelineStage.Ready ?: return
         val seg = ready.segments.getOrNull(_uiState.value.activeSegmentIndex) ?: return
+        val tokenIdx = WordTimingCalculator.findActiveTokenIndex(seg.tokens, seg.startMs)
         _uiState.value = _uiState.value.copy(
+            activeTokenIndex = tokenIdx,
             pendingSeekMs = seg.startMs,
+            currentPositionMs = seg.startMs,
             requestedPlayState = true
         )
+    }
+
+    fun cyclePlaybackSpeed() {
+        viewModelScope.launch {
+            preferencesRepository.cyclePlaybackSpeed()
+        }
+    }
+
+    fun dismissMissingVoicePrompt() {
+        _uiState.value = _uiState.value.copy(missingTtsVoice = null)
     }
 
     fun onTokenTapped(token: TranscriptToken, segment: TranscriptSegment) {
@@ -441,11 +618,9 @@ class PlayerViewModel(
 
     fun speakWord(text: String, speechRate: Float = 1.0f) {
         val ready = _uiState.value.pipelineStage as? PipelineStage.Ready ?: return
-        if (!ttsReady) return
-        val locale = Locale.forLanguageTag(ready.language.bcp47Tag)
-        textToSpeech?.language = locale
-        textToSpeech?.setSpeechRate(speechRate.coerceIn(0.5f, 1.5f))
-        textToSpeech?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "shimaku_word")
+        viewModelScope.launch {
+            ttsAudioPrepManager.speakWord(text, ready.language, speechRate)
+        }
     }
 
     fun toggleSaveInspectedWord() {
@@ -552,8 +727,6 @@ class PlayerViewModel(
     override fun onCleared() {
         super.onCleared()
         shadowingManager.release()
-        textToSpeech?.stop()
-        textToSpeech?.shutdown()
     }
 
     class Factory(
@@ -565,7 +738,8 @@ class PlayerViewModel(
         private val dictionaryRepository: DictionaryRepository,
         private val vocabularyRepository: VocabularyRepository,
         private val preferencesRepository: UserPreferencesRepository,
-        private val voskTranscriber: VoskTranscriber
+        private val voskTranscriber: VoskTranscriber,
+        private val ttsAudioPrepManager: TtsAudioPrepManager
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -578,7 +752,8 @@ class PlayerViewModel(
                 dictionaryRepository,
                 vocabularyRepository,
                 preferencesRepository,
-                voskTranscriber
+                voskTranscriber,
+                ttsAudioPrepManager
             ) as T
         }
     }

@@ -1,26 +1,40 @@
 package com.example
 
 import android.content.Context
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.media.CaptionExtractor
+import com.example.data.media.WordTimingCalculator
 import com.example.data.preferences.LearningAidMode
 import com.example.domain.model.DictionaryLookupResult
+import com.example.domain.model.StudyLanguage
 import com.example.domain.model.TranscriptSegment
 import com.example.domain.model.TranscriptToken
 import com.example.ui.components.MinimalTranscriptRail
 import com.example.ui.components.PlayerThumbDock
+import com.example.ui.components.SampleVideoStage
 import com.example.ui.components.TranscriptCard
 import com.example.ui.components.WordDefinitionSheet
+import com.example.ui.screens.ShimakuStretchSwitch
+import com.example.ui.theme.LocalReduceMotion
 import com.example.ui.theme.ShimakuTheme
 import com.example.ui.viewmodel.TokenInspectionState
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -94,7 +108,55 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `transcript card renders FlowRow tokens cleanly at runtime`() {
+    fun `word timing calculator weights morae and comma pauses cleanly`() {
+        val tokens = listOf(
+            TranscriptToken(surface = "おはようございます", lemma = "おはようございます", reading = "おはようございます"),
+            TranscriptToken(surface = "、", lemma = "、", isPunctuation = true),
+            TranscriptToken(surface = "今日", lemma = "今日", reading = "きょう"),
+            TranscriptToken(surface = "。", lemma = "。", isPunctuation = true)
+        )
+        val timed = WordTimingCalculator.assignTimedTokensForLine(
+            tokens = tokens,
+            segmentStartMs = 1000L,
+            speechStartOffsetMs = 100L,
+            speechEndOffsetMs = 2100L,
+            language = StudyLanguage.JAPANESE
+        )
+
+        assertEquals(1100L, timed[0].startMs)
+        assertEquals(-1L, timed[1].startMs)
+        assertEquals(-1L, timed[3].startMs)
+        assertTrue(timed[2].startMs > timed[0].endMs)
+        assertTrue((timed[0].endMs - timed[0].startMs) > (timed[2].endMs - timed[2].startMs))
+
+        assertEquals(-1, WordTimingCalculator.findActiveTokenIndex(timed, 1050L))
+        assertEquals(0, WordTimingCalculator.findActiveTokenIndex(timed, 1250L))
+        assertEquals(2, WordTimingCalculator.findActiveTokenIndex(timed, 2950L))
+    }
+
+    @Test
+    fun `proportional fallback timings fit within segment window`() {
+        val segment = TranscriptSegment(
+            index = 0,
+            startMs = 2000L,
+            endMs = 5000L,
+            originalText = "Bonjour tout le monde",
+            translatedText = "Hello everyone",
+            tokens = listOf(
+                TranscriptToken(surface = "Bonjour", lemma = "bonjour"),
+                TranscriptToken(surface = "tout", lemma = "tout"),
+                TranscriptToken(surface = "le", lemma = "le"),
+                TranscriptToken(surface = "monde", lemma = "monde")
+            )
+        )
+        val timed = WordTimingCalculator.assignProportionalTimings(segment, StudyLanguage.FRENCH)
+        assertTrue(timed.tokens.first().startMs >= 2000L)
+        assertTrue(timed.tokens.last().endMs <= 5050L)
+        assertTrue(timed.tokens.first().endMs < timed.tokens.last().startMs)
+    }
+
+    @Test
+    fun `transcript card renders FlowRow tokens cleanly with active word highlight`() {
         val segment = TranscriptSegment(
             index = 0,
             startMs = 0L,
@@ -124,6 +186,7 @@ class ExampleRobolectricTest {
                 TranscriptCard(
                     segment = segment,
                     isActive = true,
+                    activeTokenIndex = 0,
                     isBookmarked = false,
                     learningAidMode = LearningAidMode.ALL_SHOWN,
                     onCardClick = {},
@@ -140,16 +203,19 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `player thumb dock and minimal rail display labeled HCI controls`() {
+    fun `player thumb dock and minimal rail display labeled HCI controls and speed button`() {
         var replayClicked = false
+        var speedClicked = false
         composeTestRule.setContent {
             ShimakuTheme {
                 PlayerThumbDock(
                     isPlaying = true,
                     isShadowingActive = false,
                     learningAidMode = LearningAidMode.ALL_SHOWN,
+                    playbackSpeed = 0.75f,
                     onTogglePlayPause = {},
                     onReplayLine = { replayClicked = true },
+                    onCycleSpeed = { speedClicked = true },
                     onToggleShadowing = {},
                     onCycleLearningAids = {}
                 )
@@ -166,12 +232,63 @@ class ExampleRobolectricTest {
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("dock_play_pause_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("dock_replay_button").assertIsDisplayed().performClick()
+        composeTestRule.onNodeWithTag("dock_speed_button").assertIsDisplayed().performClick()
+        composeTestRule.onNodeWithText("0.75x").assertIsDisplayed()
         composeTestRule.onNodeWithTag("dock_mic_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("dock_learning_aid_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("rail_prev_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("rail_bookmark_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("rail_next_button").assertIsDisplayed()
         assertEquals(true, replayClicked)
+        assertEquals(true, speedClicked)
+    }
+
+    @Test
+    fun `sample video stage renders mirrored word caption and triggers speed cycle`() {
+        var speedCycles = 0
+        val segments = listOf(
+            TranscriptSegment(
+                index = 0,
+                startMs = 0L,
+                endMs = 3000L,
+                originalText = "東京駅へ行く。",
+                translatedText = "Go to Tokyo Station.",
+                tokens = listOf(
+                    TranscriptToken(surface = "東京駅", lemma = "東京駅", startMs = 0L, endMs = 1200L),
+                    TranscriptToken(surface = "へ", lemma = "へ", startMs = 1200L, endMs = 1700L),
+                    TranscriptToken(surface = "行く", lemma = "行く", startMs = 1700L, endMs = 2800L),
+                    TranscriptToken(surface = "。", lemma = "。", isPunctuation = true)
+                )
+            )
+        )
+
+        composeTestRule.setContent {
+            ShimakuTheme {
+                SampleVideoStage(
+                    title = "Sample Lesson",
+                    language = StudyLanguage.JAPANESE,
+                    segments = segments,
+                    activeSegmentIndex = 0,
+                    activeTokenIndex = 0,
+                    durationMs = 3000L,
+                    syncedAudioPath = null,
+                    playbackSpeed = 1.25f,
+                    pendingSeekMs = null,
+                    requestedPlayState = false,
+                    onSeekConsumed = {},
+                    onPlayStateConsumed = {},
+                    onProgress = { _, _, _ -> },
+                    onSpeakLine = {},
+                    onCycleSpeed = { speedCycles++ }
+                )
+            }
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("sample_stage_caption_text").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("sample_stage_speed_button").assertIsDisplayed().performClick()
+        composeTestRule.onNodeWithText("1.25x").assertIsDisplayed()
+        assertEquals(1, speedCycles)
     }
 
     @Test
@@ -208,5 +325,30 @@ class ExampleRobolectricTest {
         assertEquals(1.0f, lastRate, 0.01f)
         composeTestRule.onNodeWithTag("sheet_tts_slow_button").performClick()
         assertEquals(0.75f, lastRate, 0.01f)
+    }
+
+    @Test
+    fun `stretch switch toggles state cleanly even when reduce motion is enabled`() {
+        var finalChecked = false
+        composeTestRule.setContent {
+            ShimakuTheme(reduceMotionPreference = true) {
+                CompositionLocalProvider(LocalReduceMotion provides true) {
+                    var checked by remember { mutableStateOf(false) }
+                    ShimakuStretchSwitch(
+                        checked = checked,
+                        onCheckedChange = {
+                            checked = it
+                            finalChecked = it
+                        },
+                        modifier = Modifier.testTag("test_stretch_switch")
+                    )
+                }
+            }
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("test_stretch_switch").assertIsDisplayed().performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(finalChecked)
     }
 }

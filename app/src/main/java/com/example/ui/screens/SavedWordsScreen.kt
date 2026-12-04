@@ -4,12 +4,17 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +32,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -40,6 +46,7 @@ import androidx.compose.material.icons.rounded.SlowMotionVideo
 import androidx.compose.material.icons.rounded.Style
 import androidx.compose.material.icons.rounded.ViewList
 import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -61,7 +68,6 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
-import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Tab
@@ -80,6 +86,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -93,6 +100,12 @@ import com.example.R
 import com.example.data.local.entity.BookmarkedSentenceEntity
 import com.example.data.local.entity.SavedWordEntity
 import com.example.domain.model.StudyLanguage
+import com.example.ui.theme.BlurredIconSwap
+import com.example.ui.theme.LocalReduceMotion
+import com.example.ui.theme.ShimakuMotion
+import com.example.ui.theme.rubberBandOverscroll
+import com.example.ui.theme.staggeredRowReveal
+import com.example.ui.theme.tactilePressScale
 import com.example.ui.viewmodel.SavedWordsViewModel
 import com.example.util.formatTimestampMs
 import kotlinx.coroutines.Dispatchers
@@ -311,10 +324,11 @@ fun SavedWordsScreen(
                         )
                     } else {
                         LazyColumn(
+                            modifier = Modifier.rubberBandOverscroll(),
                             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            items(filteredWords, key = { it.id }) { word ->
+                            itemsIndexed(filteredWords, key = { _, word -> word.id }) { idx, word ->
                                 SwipeDeleteItem(
                                     onDismissed = {
                                         viewModel.deleteWord(word)
@@ -329,7 +343,8 @@ fun SavedWordsScreen(
                                                 viewModel.undoDeleteWord()
                                             }
                                         }
-                                    }
+                                    },
+                                    modifier = Modifier.staggeredRowReveal(idx)
                                 ) {
                                     SavedWordCard(
                                         item = word,
@@ -347,10 +362,11 @@ fun SavedWordsScreen(
                         )
                     } else {
                         LazyColumn(
+                            modifier = Modifier.rubberBandOverscroll(),
                             contentPadding = PaddingValues(16.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            items(bookmarks, key = { it.id }) { bookmark ->
+                            itemsIndexed(bookmarks, key = { _, bm -> bm.id }) { idx, bookmark ->
                                 SwipeDeleteItem(
                                     onDismissed = {
                                         viewModel.deleteBookmark(bookmark)
@@ -365,7 +381,8 @@ fun SavedWordsScreen(
                                                 viewModel.undoDeleteBookmark()
                                             }
                                         }
-                                    }
+                                    },
+                                    modifier = Modifier.staggeredRowReveal(idx)
                                 ) {
                                     BookmarkedSentenceCard(
                                         item = bookmark,
@@ -387,12 +404,25 @@ private fun InlineFlashcardDeck(
     onSpeak: (text: String, language: String, rate: Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val reduceMotion = LocalReduceMotion.current
     var deckOrder by remember(words) { mutableStateOf(words) }
     var currentIndex by remember(words) { mutableIntStateOf(0) }
     var isRevealed by remember(words, currentIndex) { mutableStateOf(false) }
 
     val safeIndex = currentIndex.coerceIn(0, (deckOrder.size - 1).coerceAtLeast(0))
     val card = deckOrder.getOrNull(safeIndex) ?: return
+
+    // Playful spring belongs exclusively on flashcard reveal/flip
+    val cardSpringScale by animateFloatAsState(
+        targetValue = if (isRevealed) 1.015f else 1f,
+        animationSpec = if (reduceMotion) snap() else ShimakuMotion.FlashcardFlipSpring,
+        label = "flashcard_reveal_spring"
+    )
+    val cardTiltX by animateFloatAsState(
+        targetValue = if (isRevealed) 0f else 4f,
+        animationSpec = if (reduceMotion) snap() else ShimakuMotion.FlashcardFlipSpring,
+        label = "flashcard_flip_tilt"
+    )
 
     Column(
         modifier = modifier,
@@ -409,14 +439,17 @@ private fun InlineFlashcardDeck(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            val shuffleInteraction = remember { MutableInteractionSource() }
             OutlinedButton(
                 onClick = {
                     deckOrder = deckOrder.shuffled()
                     currentIndex = 0
                     isRevealed = false
                 },
+                interactionSource = shuffleInteraction,
                 modifier = Modifier
                     .height(48.dp)
+                    .tactilePressScale(shuffleInteraction)
                     .testTag("flashcard_shuffle_button")
             ) {
                 Icon(Icons.Rounded.Shuffle, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -425,18 +458,32 @@ private fun InlineFlashcardDeck(
             }
         }
 
+        val cardInteraction = remember { MutableInteractionSource() }
         Card(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
                 .padding(vertical = 12.dp)
-                .clickable { isRevealed = !isRevealed }
+                .tactilePressScale(cardInteraction)
+                .graphicsLayer {
+                    scaleX = cardSpringScale
+                    scaleY = cardSpringScale
+                    rotationX = if (reduceMotion) 0f else cardTiltX
+                    cameraDistance = 16f * density
+                }
+                .clickable(
+                    interactionSource = cardInteraction,
+                    indication = null
+                ) { isRevealed = !isRevealed }
                 .testTag("flashcard_surface"),
             shape = RoundedCornerShape(24.dp),
             colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-            ),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+                containerColor = if (isRevealed) {
+                    MaterialTheme.colorScheme.surfaceContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerLow
+                }
+            )
         ) {
             Column(
                 modifier = Modifier
@@ -460,28 +507,36 @@ private fun InlineFlashcardDeck(
                 Spacer(modifier = Modifier.height(14.dp))
 
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    val speakNormalInteraction = remember { MutableInteractionSource() }
                     OutlinedButton(
                         onClick = { onSpeak(card.word, card.language, 1.0f) },
-                        modifier = Modifier.height(48.dp)
+                        interactionSource = speakNormalInteraction,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .tactilePressScale(speakNormalInteraction)
                     ) {
                         Icon(Icons.Rounded.VolumeUp, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("1.0x")
+                        Text("1.0x", style = MaterialTheme.typography.labelSmall)
                     }
+                    val speakSlowInteraction = remember { MutableInteractionSource() }
                     OutlinedButton(
                         onClick = { onSpeak(card.word, card.language, 0.75f) },
-                        modifier = Modifier.height(48.dp)
+                        interactionSource = speakSlowInteraction,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .tactilePressScale(speakSlowInteraction)
                     ) {
                         Icon(Icons.Rounded.SlowMotionVideo, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("0.75x")
+                        Text("0.75x", style = MaterialTheme.typography.labelSmall)
                     }
                 }
 
                 AnimatedVisibility(
                     visible = isRevealed,
-                    enter = fadeIn(),
-                    exit = fadeOut()
+                    enter = if (reduceMotion) fadeIn(tween(1)) else expandVertically() + fadeIn(ShimakuMotion.enterTween()),
+                    exit = if (reduceMotion) fadeOut(tween(1)) else shrinkVertically(ShimakuMotion.exitTween()) + fadeOut(ShimakuMotion.exitTween())
                 ) {
                     Column(
                         modifier = Modifier
@@ -525,13 +580,22 @@ private fun InlineFlashcardDeck(
 
                 if (!isRevealed) {
                     Spacer(modifier = Modifier.height(20.dp))
+                    val revealInteraction = remember { MutableInteractionSource() }
                     Button(
                         onClick = { isRevealed = true },
+                        interactionSource = revealInteraction,
                         modifier = Modifier
                             .height(48.dp)
+                            .tactilePressScale(revealInteraction)
                             .testTag("flashcard_reveal_button")
                     ) {
-                        Icon(Icons.Rounded.Visibility, contentDescription = null, modifier = Modifier.size(18.dp))
+                        BlurredIconSwap(targetState = isRevealed) { revealed ->
+                            Icon(
+                                imageVector = if (revealed) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Reveal Meaning")
                     }
@@ -545,15 +609,18 @@ private fun InlineFlashcardDeck(
                 .padding(bottom = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            val prevInteraction = remember { MutableInteractionSource() }
             OutlinedButton(
                 onClick = {
                     currentIndex = if (safeIndex > 0) safeIndex - 1 else deckOrder.lastIndex
                     isRevealed = false
                 },
                 enabled = deckOrder.size > 1,
+                interactionSource = prevInteraction,
                 modifier = Modifier
                     .weight(1f)
                     .height(48.dp)
+                    .tactilePressScale(prevInteraction, enabled = deckOrder.size > 1)
                     .testTag("flashcard_prev_button")
             ) {
                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = null)
@@ -561,15 +628,18 @@ private fun InlineFlashcardDeck(
                 Text("Previous")
             }
 
+            val nextInteraction = remember { MutableInteractionSource() }
             Button(
                 onClick = {
                     currentIndex = if (safeIndex < deckOrder.lastIndex) safeIndex + 1 else 0
                     isRevealed = false
                 },
                 enabled = deckOrder.size > 1,
+                interactionSource = nextInteraction,
                 modifier = Modifier
                     .weight(1f)
                     .height(48.dp)
+                    .tactilePressScale(nextInteraction, enabled = deckOrder.size > 1)
                     .testTag("flashcard_next_button")
             ) {
                 Text("Next")
@@ -614,6 +684,7 @@ private fun EmptySavedState(title: String, subtitle: String) {
 @Composable
 private fun SwipeDeleteItem(
     onDismissed: () -> Unit,
+    modifier: Modifier = Modifier,
     content: @Composable () -> Unit
 ) {
     val dismissState = rememberSwipeToDismissBoxState()
@@ -628,6 +699,7 @@ private fun SwipeDeleteItem(
     SwipeToDismissBox(
         state = dismissState,
         enableDismissFromStartToEnd = false,
+        modifier = modifier,
         backgroundContent = {
             Box(
                 modifier = Modifier
@@ -681,25 +753,25 @@ private fun SavedWordCard(
                     if (item.romanization.isNotBlank()) {
                         Text(
                             text = item.romanization,
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
                 if (item.partOfSpeech.isNotBlank()) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
-                    ) {
-                        Text(
-                            text = item.partOfSpeech,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
+                    Text(
+                        text = item.partOfSpeech,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 6.dp)
+                    )
                 }
-                IconButton(onClick = { onSpeak(1.0f) }) {
+                val speakInteraction = remember { MutableInteractionSource() }
+                IconButton(
+                    onClick = { onSpeak(1.0f) },
+                    interactionSource = speakInteraction,
+                    modifier = Modifier.tactilePressScale(speakInteraction)
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.VolumeUp,
                         contentDescription = "Pronounce ${item.word}",
@@ -751,7 +823,12 @@ private fun BookmarkedSentenceCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-                IconButton(onClick = onSpeak) {
+                val speakInteraction = remember { MutableInteractionSource() }
+                IconButton(
+                    onClick = onSpeak,
+                    interactionSource = speakInteraction,
+                    modifier = Modifier.tactilePressScale(speakInteraction)
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.VolumeUp,
                         contentDescription = "Speak sentence",

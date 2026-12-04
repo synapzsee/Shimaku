@@ -28,7 +28,10 @@ class MainActivity : ComponentActivity() {
             val prefs by container.preferencesRepository.preferences
                 .collectAsStateWithLifecycle(initialValue = UserPreferences())
 
-            ShimakuTheme(themeOption = prefs.theme) {
+            ShimakuTheme(
+                themeOption = prefs.theme,
+                reduceMotionPreference = prefs.reduceMotion
+            ) {
                 ShimakuNavHost(
                     container = container,
                     sharedText = pendingSharedText,

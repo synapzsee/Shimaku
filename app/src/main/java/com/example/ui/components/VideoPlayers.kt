@@ -10,20 +10,29 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -58,6 +67,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,12 +76,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
@@ -84,7 +100,11 @@ import androidx.media3.ui.PlayerView
 import com.example.data.media.ShadowingState
 import com.example.domain.model.StudyLanguage
 import com.example.domain.model.TranscriptSegment
+import com.example.ui.theme.BlurredIconSwap
+import com.example.ui.theme.LocalReduceMotion
 import com.example.ui.theme.LocalShimakuExtendedColors
+import com.example.ui.theme.ShimakuMotion
+import com.example.ui.theme.tactilePressScale
 import com.example.util.formatTimestampMs
 import com.pierfrancescosoffritti.androidyoutubeplayer.core.player.PlayerConstants
 import com.pierfrancescosoffritti.androidyoutubeplayer.core.player.YouTubePlayer
@@ -92,70 +112,163 @@ import com.pierfrancescosoffritti.androidyoutubeplayer.core.player.listeners.Abs
 import com.pierfrancescosoffritti.androidyoutubeplayer.core.player.options.IFramePlayerOptions
 import com.pierfrancescosoffritti.androidyoutubeplayer.core.player.views.YouTubePlayerView
 import kotlinx.coroutines.delay
+import java.io.File
+import kotlin.math.roundToInt
 
+@OptIn(UnstableApi::class)
 @Composable
 fun SampleVideoStage(
     title: String,
     language: StudyLanguage,
     segments: List<TranscriptSegment>,
     activeSegmentIndex: Int,
+    activeTokenIndex: Int = -1,
     durationMs: Long,
+    syncedAudioPath: String? = null,
+    playbackSpeed: Float = 1.0f,
     pendingSeekMs: Long?,
     requestedPlayState: Boolean?,
     onSeekConsumed: () -> Unit,
     onPlayStateConsumed: () -> Unit,
     onProgress: (positionMs: Long, durationMs: Long, isPlaying: Boolean) -> Unit,
     onSpeakLine: (String) -> Unit,
+    onCycleSpeed: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    var localPositionMs by remember(segments) { mutableLongStateOf(0L) }
-    var isPlaying by remember(segments) { mutableStateOf(true) }
-    var speakLinesOnAdvance by remember { mutableStateOf(true) }
-    var lastSpokenIndex by remember { mutableStateOf(-1) }
+    val context = LocalContext.current
+    val reduceMotion = LocalReduceMotion.current
+
+    var localPositionMs by remember(segments, syncedAudioPath) { mutableLongStateOf(0L) }
+    var isPlaying by remember(segments, syncedAudioPath) { mutableStateOf(true) }
+    var isMuted by remember { mutableStateOf(false) }
 
     val totalDuration = durationMs.takeIf { it > 0L }
         ?: segments.lastOrNull()?.endMs
         ?: 24_000L
 
-    LaunchedEffect(pendingSeekMs) {
-        val seek = pendingSeekMs ?: return@LaunchedEffect
-        localPositionMs = seek.coerceIn(0L, totalDuration)
-        lastSpokenIndex = -1
-        onSeekConsumed()
-        onProgress(localPositionMs, totalDuration, isPlaying)
-    }
+    val hasWavAudio = !syncedAudioPath.isNullOrBlank() && File(syncedAudioPath).exists()
 
-    LaunchedEffect(requestedPlayState) {
-        val req = requestedPlayState ?: return@LaunchedEffect
-        isPlaying = req
-        if (!req) lastSpokenIndex = -1
-        onPlayStateConsumed()
-        onProgress(localPositionMs, totalDuration, isPlaying)
-    }
-
-    LaunchedEffect(isPlaying, totalDuration, segments) {
-        while (isPlaying && segments.isNotEmpty()) {
-            delay(100L)
-            localPositionMs += 100L
-            if (localPositionMs >= totalDuration) {
-                localPositionMs = 0L
-                lastSpokenIndex = -1
+    val audioPlayer = remember(syncedAudioPath) {
+        if (hasWavAudio && syncedAudioPath != null) {
+            ExoPlayer.Builder(context).build().apply {
+                setMediaItem(MediaItem.fromUri(Uri.fromFile(File(syncedAudioPath))))
+                prepare()
+                playWhenReady = true
             }
-            onProgress(localPositionMs, totalDuration, true)
+        } else {
+            null
+        }
+    }
+
+    DisposableEffect(audioPlayer) {
+        if (audioPlayer == null) {
+            onDispose { }
+        } else {
+            val listener = object : Player.Listener {
+                override fun onIsPlayingChanged(playing: Boolean) {
+                    isPlaying = playing
+                    val pos = audioPlayer.currentPosition.coerceAtLeast(0L)
+                    localPositionMs = pos
+                    onProgress(pos, totalDuration, playing)
+                }
+
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState == Player.STATE_ENDED) {
+                        audioPlayer.seekTo(0L)
+                        audioPlayer.pause()
+                        localPositionMs = 0L
+                        isPlaying = false
+                        onProgress(0L, totalDuration, false)
+                    }
+                }
+            }
+            audioPlayer.addListener(listener)
+            onDispose {
+                audioPlayer.removeListener(listener)
+                audioPlayer.release()
+            }
+        }
+    }
+
+    LaunchedEffect(audioPlayer, playbackSpeed) {
+        audioPlayer?.setPlaybackSpeed(playbackSpeed.coerceIn(0.75f, 1.25f))
+    }
+
+    LaunchedEffect(audioPlayer, isMuted) {
+        audioPlayer?.volume = if (isMuted) 0f else 1f
+    }
+
+    // Tight 33ms frame clock synced to ExoPlayer's real audio position
+    LaunchedEffect(audioPlayer, isPlaying, totalDuration) {
+        if (audioPlayer != null) {
+            while (true) {
+                val pos = audioPlayer.currentPosition.coerceAtLeast(0L)
+                localPositionMs = pos
+                if (audioPlayer.isPlaying) {
+                    onProgress(pos, totalDuration, true)
+                }
+                delay(33L)
+            }
+        }
+    }
+
+    // Fallback wall-clock timer when device lacks TTS voice pack for WAV synthesis
+    var lastSpokenFallbackIdx by remember(segments) { mutableStateOf(-1) }
+    LaunchedEffect(audioPlayer, isPlaying, totalDuration, segments, playbackSpeed) {
+        if (audioPlayer == null && segments.isNotEmpty()) {
+            while (isPlaying) {
+                delay(50L)
+                val step = (50f * playbackSpeed).roundToInt().coerceAtLeast(10).toLong()
+                localPositionMs += step
+                if (localPositionMs >= totalDuration) {
+                    localPositionMs = 0L
+                    lastSpokenFallbackIdx = -1
+                }
+                onProgress(localPositionMs, totalDuration, true)
+            }
         }
     }
 
     val currentSegment = segments.getOrNull(activeSegmentIndex)
-    LaunchedEffect(activeSegmentIndex, isPlaying, speakLinesOnAdvance) {
-        if (isPlaying && speakLinesOnAdvance && currentSegment != null && activeSegmentIndex != lastSpokenIndex) {
-            lastSpokenIndex = activeSegmentIndex
+    LaunchedEffect(audioPlayer, activeSegmentIndex, isPlaying, isMuted) {
+        if (audioPlayer == null && isPlaying && !isMuted && currentSegment != null && activeSegmentIndex != lastSpokenFallbackIdx) {
+            lastSpokenFallbackIdx = activeSegmentIndex
             onSpeakLine(currentSegment.originalText)
         }
     }
 
+    LaunchedEffect(pendingSeekMs, audioPlayer) {
+        val seek = pendingSeekMs ?: return@LaunchedEffect
+        val clamped = seek.coerceIn(0L, totalDuration)
+        localPositionMs = clamped
+        lastSpokenFallbackIdx = -1
+        audioPlayer?.seekTo(clamped)
+        onSeekConsumed()
+        onProgress(clamped, totalDuration, audioPlayer?.isPlaying ?: isPlaying)
+    }
+
+    LaunchedEffect(requestedPlayState, audioPlayer) {
+        val req = requestedPlayState ?: return@LaunchedEffect
+        if (audioPlayer != null) {
+            if (req) {
+                if (audioPlayer.playbackState == Player.STATE_ENDED || audioPlayer.currentPosition >= totalDuration) {
+                    audioPlayer.seekTo(0L)
+                }
+                audioPlayer.play()
+            } else {
+                audioPlayer.pause()
+            }
+        } else {
+            isPlaying = req
+            if (!req) lastSpokenFallbackIdx = -1
+            onProgress(localPositionMs, totalDuration, isPlaying)
+        }
+        onPlayStateConsumed()
+    }
+
     val stageGradient = Brush.radialGradient(
         colors = listOf(
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
             MaterialTheme.colorScheme.surfaceContainerLowest
         )
     )
@@ -177,21 +290,76 @@ fun SampleVideoStage(
 
             AnimatedContent(
                 targetState = currentSegment,
-                transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(150)) },
+                transitionSpec = {
+                    if (reduceMotion) {
+                        fadeIn(tween(1)) togetherWith fadeOut(tween(1))
+                    } else {
+                        (fadeIn(ShimakuMotion.enterTween(200)) + slideInVertically(
+                            initialOffsetY = { 10 },
+                            animationSpec = ShimakuMotion.enterTween(200)
+                        )) togetherWith (fadeOut(ShimakuMotion.exitTween(160)) + slideOutVertically(
+                            targetOffsetY = { -8 },
+                            animationSpec = ShimakuMotion.exitTween(160)
+                        ))
+                    }
+                },
                 label = "sample_caption_transition"
             ) { seg ->
                 if (seg != null) {
+                    val primaryColor = MaterialTheme.colorScheme.primary
+                    val onSurfaceColor = MaterialTheme.colorScheme.onSurface
+                    val activeHighlightBg = primaryColor.copy(alpha = 0.16f)
+
+                    val highlightedLine = buildAnnotatedString {
+                        if (seg.tokens.isEmpty()) {
+                            append(seg.originalText)
+                        } else {
+                            val addSpaces = language == StudyLanguage.FRENCH ||
+                                language == StudyLanguage.SPANISH ||
+                                language == StudyLanguage.GERMAN ||
+                                language == StudyLanguage.ENGLISH
+                            seg.tokens.forEachIndexed { idx, tok ->
+                                if (addSpaces && idx > 0 && !tok.isPunctuation) {
+                                    append(" ")
+                                }
+                                val isCurrentWord = idx == activeTokenIndex && !tok.isPunctuation
+                                val isPastWord = activeTokenIndex >= 0 && idx < activeTokenIndex && !tok.isPunctuation
+                                when {
+                                    isCurrentWord -> withStyle(
+                                        SpanStyle(
+                                            color = primaryColor,
+                                            background = activeHighlightBg,
+                                            fontWeight = FontWeight.ExtraBold
+                                        )
+                                    ) { append(tok.surface) }
+                                    isPastWord -> withStyle(
+                                        SpanStyle(
+                                            color = onSurfaceColor,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    ) { append(tok.surface) }
+                                    else -> withStyle(
+                                        SpanStyle(
+                                            color = onSurfaceColor.copy(alpha = if (activeTokenIndex >= 0) 0.72f else 0.96f),
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    ) { append(tok.surface) }
+                                }
+                            }
+                        }
+                    }
+
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = seg.originalText,
-                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                            color = MaterialTheme.colorScheme.onSurface,
+                            text = highlightedLine,
+                            style = MaterialTheme.typography.titleLarge,
                             textAlign = TextAlign.Center,
                             maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("sample_stage_caption_text")
                         )
                         if (seg.translatedText.isNotBlank()) {
                             Text(
@@ -217,45 +385,83 @@ fun SampleVideoStage(
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                val playInteraction = remember { MutableInteractionSource() }
                 Surface(
                     shape = CircleShape,
-                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                    modifier = Modifier.tactilePressScale(playInteraction)
                 ) {
                     IconButton(
                         onClick = {
-                            isPlaying = !isPlaying
-                            onProgress(localPositionMs, totalDuration, isPlaying)
+                            if (audioPlayer != null) {
+                                if (audioPlayer.isPlaying) audioPlayer.pause() else audioPlayer.play()
+                            } else {
+                                isPlaying = !isPlaying
+                                onProgress(localPositionMs, totalDuration, isPlaying)
+                            }
                         },
+                        interactionSource = playInteraction,
                         modifier = Modifier
-                            .size(44.dp)
+                            .size(48.dp)
                             .testTag("sample_stage_play_pause")
                     ) {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = if (isPlaying) "Pause sample" else "Play sample",
-                            tint = MaterialTheme.colorScheme.primary
-                        )
+                        BlurredIconSwap(targetState = isPlaying) { playing ->
+                            Icon(
+                                imageVector = if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = if (playing) "Pause sample" else "Play sample",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
                     }
                 }
 
-                AnimatedAudioBars(isActive = isPlaying)
+                AnimatedAudioBars(isActive = isPlaying && !isMuted)
 
+                val muteInteraction = remember { MutableInteractionSource() }
                 Surface(
                     shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.7f)
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f),
+                    modifier = Modifier.tactilePressScale(muteInteraction)
                 ) {
                     IconButton(
-                        onClick = { speakLinesOnAdvance = !speakLinesOnAdvance },
+                        onClick = { isMuted = !isMuted },
+                        interactionSource = muteInteraction,
                         modifier = Modifier
-                            .size(44.dp)
+                            .size(48.dp)
                             .testTag("sample_stage_tts_toggle")
                     ) {
-                        Icon(
-                            imageVector = if (speakLinesOnAdvance) Icons.Rounded.VolumeUp else Icons.Rounded.VolumeOff,
-                            contentDescription = if (speakLinesOnAdvance) "Mute line narration" else "Speak lines aloud",
-                            tint = if (speakLinesOnAdvance) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
+                        BlurredIconSwap(targetState = isMuted) { muted ->
+                            Icon(
+                                imageVector = if (muted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                                contentDescription = if (muted) "Unmute narration" else "Mute narration",
+                                tint = if (muted) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.secondary
+                            )
+                        }
+                    }
+                }
+
+                if (onCycleSpeed != null) {
+                    val speedInteraction = remember { MutableInteractionSource() }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.78f),
+                        modifier = Modifier
+                            .tactilePressScale(speedInteraction)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(
+                                interactionSource = speedInteraction,
+                                indication = null,
+                                onClick = onCycleSpeed
+                            )
+                            .testTag("sample_stage_speed_button")
+                    ) {
+                        Text(
+                            text = formatSpeedLabel(playbackSpeed),
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)
                         )
                     }
                 }
@@ -270,8 +476,15 @@ fun SampleVideoStage(
     }
 }
 
+private fun formatSpeedLabel(speed: Float): String = when {
+    speed < 0.9f -> "0.75x"
+    speed > 1.15f -> "1.25x"
+    else -> "1.0x"
+}
+
 @Composable
 private fun AnimatedAudioBars(isActive: Boolean) {
+    val reduceMotion = LocalReduceMotion.current
     val transition = rememberInfiniteTransition(label = "bars")
     val bar1 by transition.animateFloat(
         initialValue = 0.35f,
@@ -292,7 +505,7 @@ private fun AnimatedAudioBars(isActive: Boolean) {
         label = "b3"
     )
 
-    val heights = if (isActive) listOf(bar1, bar2, bar3) else listOf(0.3f, 0.3f, 0.3f)
+    val heights = if (isActive && !reduceMotion) listOf(bar1, bar2, bar3) else if (isActive) listOf(0.8f, 0.55f, 0.75f) else listOf(0.3f, 0.3f, 0.3f)
     Row(
         horizontalArrangement = Arrangement.spacedBy(3.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -397,6 +610,7 @@ fun YouTubeVideoPane(
 @Composable
 fun LocalVideoPane(
     videoUriString: String,
+    playbackSpeed: Float = 1.0f,
     pendingSeekMs: Long?,
     requestedPlayState: Boolean?,
     onSeekConsumed: () -> Unit,
@@ -410,6 +624,10 @@ fun LocalVideoPane(
             setMediaItem(MediaItem.fromUri(Uri.parse(videoUriString)))
             prepare()
         }
+    }
+
+    LaunchedEffect(exoPlayer, playbackSpeed) {
+        exoPlayer.setPlaybackSpeed(playbackSpeed.coerceIn(0.75f, 1.25f))
     }
 
     DisposableEffect(exoPlayer) {
@@ -436,7 +654,7 @@ fun LocalVideoPane(
                 exoPlayer.duration.coerceAtLeast(0L),
                 exoPlayer.isPlaying
             )
-            delay(250L)
+            delay(80L)
         }
     }
 
@@ -471,14 +689,32 @@ fun ThinVideoScrubber(
     modifier: Modifier = Modifier
 ) {
     val extendedColors = LocalShimakuExtendedColors.current
-    val fraction = if (durationMs > 0L) {
+    val reduceMotion = LocalReduceMotion.current
+
+    var isDragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(0f) }
+
+    val liveFraction = if (durationMs > 0L) {
         (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
+    val displayFraction = if (isDragging) dragFraction else liveFraction
 
-    Box(
+    // 12% horizontal stretch on moving scrubber thumb (Squash & Stretch + Don't tween while held)
+    val thumbStretchX by animateFloatAsState(
+        targetValue = if (!reduceMotion && isDragging) 1f + ShimakuMotion.KNOB_STRETCH_FACTOR else 1f,
+        animationSpec = if (isDragging || reduceMotion) snap() else ShimakuMotion.enterTween(160),
+        label = "scrubber_thumb_stretch"
+    )
+    val thumbSquashY by animateFloatAsState(
+        targetValue = if (!reduceMotion && isDragging) 0.90f else 1f,
+        animationSpec = if (isDragging || reduceMotion) snap() else ShimakuMotion.enterTween(160),
+        label = "scrubber_thumb_squash"
+    )
+
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .height(10.dp)
+            .height(20.dp)
             .pointerInput(durationMs) {
                 detectTapGestures { offset ->
                     if (durationMs > 0L && size.width > 0) {
@@ -487,6 +723,26 @@ fun ThinVideoScrubber(
                     }
                 }
             }
+            .pointerInput(durationMs) {
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        if (durationMs > 0L && size.width > 0) {
+                            isDragging = true
+                            dragFraction = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                        }
+                    },
+                    onHorizontalDrag = { change, _ ->
+                        if (durationMs > 0L && size.width > 0) {
+                            change.consume()
+                            val ratio = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                            dragFraction = ratio
+                            onSeekTo((durationMs * ratio).toLong())
+                        }
+                    },
+                    onDragEnd = { isDragging = false },
+                    onDragCancel = { isDragging = false }
+                )
+            }
             .testTag("video_linear_scrubber"),
         contentAlignment = Alignment.BottomStart
     ) {
@@ -494,12 +750,29 @@ fun ThinVideoScrubber(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(4.dp)
-                .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f))
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.7f))
         )
         Box(
             modifier = Modifier
-                .fillMaxWidth(fraction)
+                .fillMaxWidth(displayFraction)
                 .height(4.dp)
+                .background(extendedColors.scrubberColor)
+        )
+
+        val thumbWidthPx = with(androidx.compose.ui.platform.LocalDensity.current) { 14.dp.toPx() }
+        val maxOffsetPx = (constraints.maxWidth.toFloat() - thumbWidthPx).coerceAtLeast(0f)
+        val thumbOffsetX = (maxOffsetPx * displayFraction).roundToInt()
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .offset { IntOffset(thumbOffsetX, -2) }
+                .size(width = 14.dp, height = 8.dp)
+                .graphicsLayer {
+                    scaleX = thumbStretchX
+                    scaleY = thumbSquashY
+                }
+                .clip(CircleShape)
                 .background(extendedColors.scrubberColor)
         )
     }
@@ -516,6 +789,7 @@ fun CompactShadowingBar(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val reduceMotion = LocalReduceMotion.current
     var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
@@ -542,8 +816,8 @@ fun CompactShadowingBar(
 
     AnimatedVisibility(
         visible = state.isVisible,
-        enter = expandVertically(),
-        exit = shrinkVertically(),
+        enter = if (reduceMotion) fadeIn(tween(1)) else expandVertically(ShimakuMotion.enterTween()) + fadeIn(ShimakuMotion.enterTween()),
+        exit = if (reduceMotion) fadeOut(tween(1)) else shrinkVertically(ShimakuMotion.exitTween()) + fadeOut(ShimakuMotion.exitTween()),
         modifier = modifier
     ) {
         Surface(
@@ -558,11 +832,13 @@ fun CompactShadowingBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val recInteraction = remember { MutableInteractionSource() }
                 FilledTonalIconButton(
                     onClick = {
                         if (state.isRecording) onStopRecord()
                         else withMicPermission { onStartRecord() }
                     },
+                    interactionSource = recInteraction,
                     colors = IconButtonDefaults.filledTonalIconButtonColors(
                         containerColor = if (state.isRecording) {
                             MaterialTheme.colorScheme.error
@@ -577,19 +853,25 @@ fun CompactShadowingBar(
                     ),
                     modifier = Modifier
                         .size(48.dp)
+                        .tactilePressScale(recInteraction)
                         .testTag("shadow_record_button")
                 ) {
-                    Icon(
-                        imageVector = if (state.isRecording) Icons.Rounded.Stop else Icons.Rounded.Mic,
-                        contentDescription = if (state.isRecording) "Stop recording" else "Record voice"
-                    )
+                    BlurredIconSwap(targetState = state.isRecording) { recording ->
+                        Icon(
+                            imageVector = if (recording) Icons.Rounded.Stop else Icons.Rounded.Mic,
+                            contentDescription = if (recording) "Stop recording" else "Record voice"
+                        )
+                    }
                 }
 
+                val selfInteraction = remember { MutableInteractionSource() }
                 FilledTonalIconButton(
                     onClick = onTogglePlaySelf,
                     enabled = state.hasRecording && !state.isRecording,
+                    interactionSource = selfInteraction,
                     modifier = Modifier
                         .size(48.dp)
+                        .tactilePressScale(selfInteraction, enabled = state.hasRecording && !state.isRecording)
                         .testTag("shadow_play_self_button")
                 ) {
                     Icon(
@@ -598,10 +880,13 @@ fun CompactShadowingBar(
                     )
                 }
 
+                val replayInteraction = remember { MutableInteractionSource() }
                 FilledTonalIconButton(
                     onClick = onReplayClip,
+                    interactionSource = replayInteraction,
                     modifier = Modifier
                         .size(48.dp)
+                        .tactilePressScale(replayInteraction)
                         .testTag("shadow_replay_clip_button")
                 ) {
                     Icon(
@@ -610,10 +895,13 @@ fun CompactShadowingBar(
                     )
                 }
 
+                val checkInteraction = remember { MutableInteractionSource() }
                 FilledTonalIconButton(
                     onClick = { withMicPermission { onRunSpeechCheck() } },
+                    interactionSource = checkInteraction,
                     modifier = Modifier
                         .size(48.dp)
+                        .tactilePressScale(checkInteraction)
                         .testTag("shadow_speech_check_button")
                 ) {
                     Icon(

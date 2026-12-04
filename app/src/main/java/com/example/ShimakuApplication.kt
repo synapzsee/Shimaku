@@ -6,6 +6,7 @@ import com.example.data.media.CaptionExtractor
 import com.example.data.media.LanguageDetector
 import com.example.data.media.TranscriptTokenizer
 import com.example.data.media.TranslationManager
+import com.example.data.media.TtsAudioPrepManager
 import com.example.data.media.VoskTranscriber
 import com.example.data.preferences.UserPreferencesRepository
 import com.example.data.repository.DictionaryRepository
@@ -58,6 +59,10 @@ class AppContainer(application: Application) {
 
     val voskTranscriber: VoskTranscriber by lazy {
         VoskTranscriber(application, okHttpClient)
+    }
+
+    val ttsAudioPrepManager: TtsAudioPrepManager by lazy {
+        TtsAudioPrepManager(application)
     }
 }
 

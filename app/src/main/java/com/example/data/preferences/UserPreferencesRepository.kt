@@ -5,6 +5,8 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -30,7 +32,10 @@ data class UserPreferences(
     val useOnlineTranslate: Boolean = false,
     val autoPauseOnWordTap: Boolean = true,
     val learningAidMode: LearningAidMode = LearningAidMode.ALL_SHOWN,
-    val autoDownloadFullDictionaries: Boolean = false
+    val autoDownloadFullDictionaries: Boolean = false,
+    val playbackSpeed: Float = 1.0f,
+    val captionSyncOffsetMs: Int = 0,
+    val reduceMotion: Boolean = false
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -41,6 +46,9 @@ class UserPreferencesRepository(private val context: Context) {
         val AUTO_PAUSE_ON_TAP = booleanPreferencesKey("auto_pause_on_tap")
         val LEARNING_AID_MODE = stringPreferencesKey("learning_aid_mode")
         val AUTO_DOWNLOAD_DICTIONARIES = booleanPreferencesKey("auto_download_dictionaries")
+        val PLAYBACK_SPEED = floatPreferencesKey("playback_speed")
+        val CAPTION_SYNC_OFFSET_MS = intPreferencesKey("caption_sync_offset_ms")
+        val REDUCE_MOTION = booleanPreferencesKey("reduce_motion")
     }
 
     val preferences: Flow<UserPreferences> = context.dataStore.data.map { prefs ->
@@ -53,7 +61,10 @@ class UserPreferencesRepository(private val context: Context) {
             learningAidMode = prefs[Keys.LEARNING_AID_MODE]?.let { name ->
                 LearningAidMode.entries.firstOrNull { it.name == name }
             } ?: LearningAidMode.ALL_SHOWN,
-            autoDownloadFullDictionaries = prefs[Keys.AUTO_DOWNLOAD_DICTIONARIES] ?: false
+            autoDownloadFullDictionaries = prefs[Keys.AUTO_DOWNLOAD_DICTIONARIES] ?: false,
+            playbackSpeed = (prefs[Keys.PLAYBACK_SPEED] ?: 1.0f).coerceIn(0.75f, 1.25f),
+            captionSyncOffsetMs = (prefs[Keys.CAPTION_SYNC_OFFSET_MS] ?: 0).coerceIn(-300, 300),
+            reduceMotion = prefs[Keys.REDUCE_MOTION] ?: false
         )
     }
 
@@ -81,5 +92,31 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setLearningAidMode(mode: LearningAidMode) {
         context.dataStore.edit { it[Keys.LEARNING_AID_MODE] = mode.name }
+    }
+
+    suspend fun cyclePlaybackSpeed(): Float {
+        var nextSpeed = 1.0f
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.PLAYBACK_SPEED] ?: 1.0f
+            nextSpeed = when {
+                current < 0.9f -> 1.0f
+                current < 1.15f -> 1.25f
+                else -> 0.75f
+            }
+            prefs[Keys.PLAYBACK_SPEED] = nextSpeed
+        }
+        return nextSpeed
+    }
+
+    suspend fun setPlaybackSpeed(speed: Float) {
+        context.dataStore.edit { it[Keys.PLAYBACK_SPEED] = speed.coerceIn(0.75f, 1.25f) }
+    }
+
+    suspend fun setCaptionSyncOffsetMs(offsetMs: Int) {
+        context.dataStore.edit { it[Keys.CAPTION_SYNC_OFFSET_MS] = offsetMs.coerceIn(-300, 300) }
+    }
+
+    suspend fun setReduceMotion(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.REDUCE_MOTION] = enabled }
     }
 }

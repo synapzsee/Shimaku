@@ -52,6 +52,14 @@ class SettingsViewModel(
         viewModelScope.launch { preferencesRepository.setAutoPauseOnWordTap(enabled) }
     }
 
+    fun setCaptionSyncOffsetMs(offsetMs: Int) {
+        viewModelScope.launch { preferencesRepository.setCaptionSyncOffsetMs(offsetMs) }
+    }
+
+    fun toggleReduceMotion(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setReduceMotion(enabled) }
+    }
+
     fun downloadMlKitModel(language: StudyLanguage) {
         viewModelScope.launch { translationManager.downloadModel(language) }
     }

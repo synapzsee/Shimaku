@@ -1,5 +1,7 @@
 package com.example.ui.components
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,11 +36,25 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.ui.theme.BlurredIconSwap
+import com.example.ui.theme.ConfirmationPulseRing
+import com.example.ui.theme.LocalReduceMotion
+import com.example.ui.theme.ShimakuMotion
+import com.example.ui.theme.staggeredRowReveal
+import com.example.ui.theme.tactilePressScale
 import com.example.ui.viewmodel.TokenInspectionState
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -51,7 +67,27 @@ fun WordDefinitionSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val reduceMotion = LocalReduceMotion.current
     val lookup = inspection.lookupResult
+
+    val sheetScale = remember { Animatable(if (reduceMotion) 1f else ShimakuMotion.POPOVER_START_SCALE) }
+    LaunchedEffect(inspection.token.surface, reduceMotion) {
+        if (reduceMotion) {
+            sheetScale.snapTo(1f)
+        } else {
+            sheetScale.snapTo(ShimakuMotion.POPOVER_START_SCALE)
+            sheetScale.animateTo(1f, ShimakuMotion.enterTween(ShimakuMotion.DURATION_ENTER_MS))
+        }
+    }
+
+    var savePulseCount by remember { mutableIntStateOf(0) }
+    var prevSaved by remember { mutableStateOf(isSaved) }
+    LaunchedEffect(isSaved) {
+        if (isSaved && !prevSaved) {
+            savePulseCount++
+        }
+        prevSaved = isSaved
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -61,6 +97,11 @@ fun WordDefinitionSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .graphicsLayer {
+                    scaleX = sheetScale.value
+                    scaleY = sheetScale.value
+                    transformOrigin = TransformOrigin(0.5f, 1f)
+                }
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp)
@@ -80,7 +121,7 @@ fun WordDefinitionSheet(
                         val reading = lookup?.reading?.takeIf { it.isNotBlank() && it != inspection.token.surface }
                         val rom = lookup?.romanization?.takeIf { it.isNotBlank() }
                         if (reading != null) append(reading)
-                        if (reading != null && rom != null) append("  |  ")
+                        if (reading != null && rom != null) append(" · ")
                         if (rom != null) append(rom)
                     }
                     if (subReading.isNotBlank()) {
@@ -104,52 +145,46 @@ fun WordDefinitionSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-            // Non-interactive semantic POS badge + base lemma metadata
             val pos = lookup?.partOfSpeech?.takeIf { it.isNotBlank() } ?: inspection.token.partOfSpeech
             val hasLemma = lookup != null && lookup.lemma.isNotBlank() && lookup.lemma != inspection.token.surface
             if (pos.isNotBlank() || hasLemma) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (pos.isNotBlank()) {
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
-                        ) {
-                            Text(
-                                text = pos,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            )
-                        }
+                        Text(
+                            text = pos,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.primary
+                        )
                     }
-
                     if (hasLemma && lookup != null) {
                         Text(
-                            text = "Base: ${lookup.lemma}",
+                            text = "Base form: ${lookup.lemma}",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(12.dp))
             }
 
-            // Dual-speed pronunciation controls (1.0x Normal & 0.75x Slow)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                val normalInteraction = remember { MutableInteractionSource() }
                 OutlinedButton(
                     onClick = { onSpeakWord(inspection.token.surface, 1.0f) },
+                    interactionSource = normalInteraction,
                     contentPadding = PaddingValues(horizontal = 14.dp),
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
+                        .tactilePressScale(normalInteraction)
                         .testTag("sheet_tts_button")
                 ) {
                     Icon(
@@ -161,12 +196,15 @@ fun WordDefinitionSheet(
                     Text("Pronounce 1.0x")
                 }
 
+                val slowInteraction = remember { MutableInteractionSource() }
                 OutlinedButton(
                     onClick = { onSpeakWord(inspection.token.surface, 0.75f) },
+                    interactionSource = slowInteraction,
                     contentPadding = PaddingValues(horizontal = 14.dp),
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
+                        .tactilePressScale(slowInteraction)
                         .testTag("sheet_tts_slow_button")
                 ) {
                     Icon(
@@ -202,13 +240,14 @@ fun WordDefinitionSheet(
                         Text(
                             text = "${idx + 1}. $def",
                             style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.staggeredRowReveal(idx)
                         )
                     }
                     if (lookup.fromFallbackTranslator) {
                         Text(
-                            text = "Translated via on-device ML Kit fallback",
-                            style = MaterialTheme.typography.labelSmall,
+                            text = "Translated offline via ML Kit",
+                            style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -227,8 +266,8 @@ fun WordDefinitionSheet(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
-                            text = "In context",
-                            style = MaterialTheme.typography.labelSmall,
+                            text = "In sentence",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = MaterialTheme.colorScheme.primary
                         )
                         Text(
@@ -249,20 +288,35 @@ fun WordDefinitionSheet(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            FilledTonalButton(
-                onClick = onToggleSave,
-                enabled = !inspection.isLoading,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .testTag("sheet_save_word_button")
+            val saveInteraction = remember { MutableInteractionSource() }
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = if (isSaved) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
-                    contentDescription = null
+                FilledTonalButton(
+                    onClick = onToggleSave,
+                    enabled = !inspection.isLoading,
+                    interactionSource = saveInteraction,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .tactilePressScale(saveInteraction, enabled = !inspection.isLoading)
+                        .testTag("sheet_save_word_button")
+                ) {
+                    BlurredIconSwap(targetState = isSaved) { saved ->
+                        Icon(
+                            imageVector = if (saved) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                            contentDescription = null
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(text = if (isSaved) "Saved to Vocabulary" else "Save Word")
+                }
+                ConfirmationPulseRing(
+                    triggerCount = savePulseCount,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(48.dp)
                 )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(text = if (isSaved) "Saved to Vocabulary" else "Save Word")
             }
         }
     }

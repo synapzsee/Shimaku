@@ -1,7 +1,9 @@
 package com.example.ui.theme
 
 import android.os.Build
+import android.provider.Settings
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
@@ -12,11 +14,11 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.compose.foundation.shape.RoundedCornerShape
 import com.example.data.preferences.AppThemeOption
 
 @Immutable
@@ -131,10 +133,21 @@ private val ShimakuShapes = Shapes(
 @Composable
 fun ShimakuTheme(
     themeOption: AppThemeOption = AppThemeOption.CATPPUCCIN_MOCHA,
+    reduceMotionPreference: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val context = LocalContext.current
     val systemDark = isSystemInDarkTheme()
+    val systemReduceMotion = remember(context) {
+        runCatching {
+            Settings.Global.getFloat(
+                context.contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f
+            ) == 0f
+        }.getOrDefault(false)
+    }
+    val reduceMotion = reduceMotionPreference || systemReduceMotion
 
     val (colorScheme, extendedColors) = when (themeOption) {
         AppThemeOption.CATPPUCCIN_MOCHA -> CatppuccinMochaColorScheme to ShimakuExtendedColors(
@@ -185,7 +198,10 @@ fun ShimakuTheme(
         }
     }
 
-    CompositionLocalProvider(LocalShimakuExtendedColors provides extendedColors) {
+    CompositionLocalProvider(
+        LocalShimakuExtendedColors provides extendedColors,
+        LocalReduceMotion provides reduceMotion
+    ) {
         MaterialTheme(
             colorScheme = colorScheme,
             typography = ShimakuTypography,

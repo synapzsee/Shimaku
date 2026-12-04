@@ -57,7 +57,9 @@ data class TranscriptToken(
     val partOfSpeech: String = "",
     val shortGloss: String = "",
     val hasKanji: Boolean = false,
-    val isPunctuation: Boolean = false
+    val isPunctuation: Boolean = false,
+    val startMs: Long = -1L,
+    val endMs: Long = -1L
 )
 
 data class TranscriptSegment(
@@ -67,7 +69,8 @@ data class TranscriptSegment(
     val originalText: String,
     val translatedText: String = "",
     val translationTier: String = "",
-    val tokens: List<TranscriptToken> = emptyList()
+    val tokens: List<TranscriptToken> = emptyList(),
+    val audioPath: String? = null
 )
 
 data class DictionaryLookupResult(
@@ -80,9 +83,29 @@ data class DictionaryLookupResult(
     val fromFallbackTranslator: Boolean = false
 )
 
+enum class PrepStepKind {
+    CAPTIONS,
+    LANGUAGE,
+    TRANSLATION,
+    TOKENIZATION,
+    VOICE_AUDIO
+}
+
+data class PrepStepItem(
+    val kind: PrepStepKind,
+    val label: String,
+    val isDone: Boolean = false,
+    val isCurrent: Boolean = false
+)
+
 sealed interface PipelineStage {
     data object Idle : PipelineStage
-    data class Loading(val message: String) : PipelineStage
+    data class Loading(
+        val message: String,
+        val steps: List<PrepStepItem> = emptyList(),
+        val progress: Float? = null,
+        val detail: String = ""
+    ) : PipelineStage
     data class NeedsOfflineStt(
         val reason: String,
         val language: StudyLanguage
@@ -90,7 +113,9 @@ sealed interface PipelineStage {
     data class Ready(
         val title: String,
         val language: StudyLanguage,
-        val segments: List<TranscriptSegment>
+        val segments: List<TranscriptSegment>,
+        val syncedAudioPath: String? = null,
+        val missingTtsVoice: StudyLanguage? = null
     ) : PipelineStage
     data class Error(val message: String) : PipelineStage
 }
