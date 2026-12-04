@@ -3,13 +3,14 @@ package com.example.data.media
 import com.example.domain.model.StudyLanguage
 import com.example.util.awaitResult
 import com.google.mlkit.nl.languageid.LanguageIdentification
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 class LanguageDetector {
 
     suspend fun detectLanguage(sampleText: String, trackHint: String? = null): StudyLanguage =
-        withContext(Dispatchers.IO) {
+        withContext(Dispatchers.Default) {
             val trimmed = sampleText.take(1500)
             if (trimmed.isBlank()) {
                 return@withContext StudyLanguage.fromCode(trackHint)
@@ -47,6 +48,8 @@ class LanguageDetector {
                 } finally {
                     identifier.close()
                 }
+            }.onFailure {
+                if (it is CancellationException) throw it
             }.getOrNull()
 
             if (mlKitDetected != null && mlKitDetected != StudyLanguage.OTHER) {

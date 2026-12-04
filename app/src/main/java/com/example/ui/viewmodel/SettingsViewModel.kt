@@ -33,11 +33,9 @@ class SettingsViewModel(
     val voskState: StateFlow<VoskUiState> = voskTranscriber.state
 
     init {
-        viewModelScope.launch {
-            translationManager.refreshDownloadedModels()
-            dictionaryRepository.ensureStarterSeeded()
-            voskTranscriber.refreshInstalled()
-        }
+        viewModelScope.launch { translationManager.refreshDownloadedModels() }
+        viewModelScope.launch { dictionaryRepository.ensureStarterSeeded() }
+        viewModelScope.launch { voskTranscriber.refreshInstalled() }
     }
 
     fun selectTheme(theme: AppThemeOption) {

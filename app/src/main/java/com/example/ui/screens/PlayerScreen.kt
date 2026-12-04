@@ -343,7 +343,7 @@ fun PlayerScreen(
                     }
 
                     ThinVideoScrubber(
-                        positionMs = uiState.currentPositionMs,
+                        positionMsFlow = viewModel.playbackPositionMs,
                         durationMs = uiState.durationMs,
                         onSeekTo = viewModel::seekToPosition,
                         modifier = Modifier.align(Alignment.BottomCenter)
@@ -537,14 +537,20 @@ fun PlayerScreen(
                                             items = stage.segments,
                                             key = { _, seg -> seg.index }
                                         ) { idx, segment ->
+                                            val onCardClick = remember(viewModel, idx) { { viewModel.seekToSegment(idx) } }
+                                            val onTokenClick = remember(viewModel, segment) {
+                                                { token: com.example.domain.model.TranscriptToken ->
+                                                    viewModel.onTokenTapped(token, segment)
+                                                }
+                                            }
                                             TranscriptCard(
                                                 segment = segment,
                                                 isActive = idx == uiState.activeSegmentIndex,
                                                 activeTokenIndex = if (idx == uiState.activeSegmentIndex) uiState.activeTokenIndex else -1,
                                                 isBookmarked = idx in bookmarkedIndices,
                                                 learningAidMode = prefs.learningAidMode,
-                                                onCardClick = { viewModel.seekToSegment(idx) },
-                                                onTokenClick = { token -> viewModel.onTokenTapped(token, segment) },
+                                                onCardClick = onCardClick,
+                                                onTokenClick = onTokenClick,
                                                 modifier = Modifier.staggeredRowReveal(idx)
                                             )
                                         }

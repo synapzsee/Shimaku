@@ -1,5 +1,6 @@
 package com.example.domain.model
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -48,6 +49,7 @@ enum class StudyLanguage(
     }
 }
 
+@Immutable
 data class TranscriptToken(
     val surface: String,
     val lemma: String,
@@ -62,6 +64,7 @@ data class TranscriptToken(
     val endMs: Long = -1L
 )
 
+@Immutable
 data class TranscriptSegment(
     val index: Int,
     val startMs: Long,
@@ -73,6 +76,7 @@ data class TranscriptSegment(
     val audioPath: String? = null
 )
 
+@Immutable
 data class DictionaryLookupResult(
     val word: String,
     val lemma: String,
@@ -91,6 +95,7 @@ enum class PrepStepKind {
     VOICE_AUDIO
 }
 
+@Immutable
 data class PrepStepItem(
     val kind: PrepStepKind,
     val label: String,
@@ -98,6 +103,7 @@ data class PrepStepItem(
     val isCurrent: Boolean = false
 )
 
+@Immutable
 sealed interface PipelineStage {
     data object Idle : PipelineStage
     data class Loading(

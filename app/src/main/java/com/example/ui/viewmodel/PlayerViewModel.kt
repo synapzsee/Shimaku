@@ -32,8 +32,13 @@ import com.example.domain.model.StudyLanguage
 import com.example.domain.model.TranscriptSegment
 import com.example.domain.model.TranscriptToken
 import com.example.domain.model.VideoSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -42,6 +47,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class TokenInspectionState(
     val token: TranscriptToken,
@@ -53,7 +59,6 @@ data class TokenInspectionState(
 data class PlayerUiState(
     val source: VideoSource? = null,
     val pipelineStage: PipelineStage = PipelineStage.Idle,
-    val currentPositionMs: Long = 0L,
     val durationMs: Long = 0L,
     val isPlaying: Boolean = false,
     val activeSegmentIndex: Int = 0,
@@ -84,6 +89,9 @@ class PlayerViewModel(
     private val _uiState = MutableStateFlow(PlayerUiState())
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
 
+    private val _playbackPositionMs = MutableStateFlow(0L)
+    val playbackPositionMs: StateFlow<Long> = _playbackPositionMs.asStateFlow()
+
     val preferences: StateFlow<UserPreferences> = preferencesRepository.preferences
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
 
@@ -110,10 +118,16 @@ class PlayerViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     private var lastPositionSavedAt = 0L
+    private var loadJob: Job? = null
+    private var tokenLookupJob: Job? = null
+    private var savePositionJob: Job? = null
 
     fun loadVideo(source: VideoSource) {
         val current = _uiState.value.source
         if (current == source && _uiState.value.pipelineStage is PipelineStage.Ready) return
+
+        loadJob?.cancel()
+        tokenLookupJob?.cancel()
 
         val vid = when (source) {
             is VideoSource.YouTube -> source.videoId
@@ -121,6 +135,7 @@ class PlayerViewModel(
             is VideoSource.Sample -> source.sampleId
         }
         currentVideoId.value = vid
+        _playbackPositionMs.value = 0L
         val includeVoice = source is VideoSource.Sample
         _uiState.value = PlayerUiState(
             source = source,
@@ -132,7 +147,7 @@ class PlayerViewModel(
             )
         )
 
-        viewModelScope.launch {
+        loadJob = viewModelScope.launch {
             runCaptionPipeline(source)
         }
     }
@@ -187,6 +202,9 @@ class PlayerViewModel(
                         val sampleFallback = com.example.data.media.SampleVideoCatalog.findById(source.videoId)
                         val extractedResult = runCatching {
                             captionExtractor.fetchYouTubeCaptions(source.videoId)
+                        }
+                        extractedResult.exceptionOrNull()?.let { err ->
+                            if (err is CancellationException) throw err
                         }
                         val extracted = extractedResult.getOrNull()
                         if (extracted != null && extracted.primaryCues.isNotEmpty()) {
@@ -279,22 +297,25 @@ class PlayerViewModel(
                 )
             )
 
-            val baseSegments = cues.mapIndexed { idx, cue ->
-                val tokens = transcriptTokenizer.tokenize(cue.text, detectedLanguage)
-                val tr = translations.getOrNull(idx)
-                TranscriptSegment(
-                    index = idx,
-                    startMs = cue.startMs,
-                    endMs = cue.endMs,
-                    originalText = cue.text,
-                    translatedText = tr?.text.orEmpty(),
-                    translationTier = tr?.tierUsed.orEmpty(),
-                    tokens = tokens
-                )
-            }
-
-            var finalSegments = baseSegments.map { seg ->
-                WordTimingCalculator.assignProportionalTimings(seg, detectedLanguage)
+            transcriptTokenizer.prewarm(detectedLanguage)
+            var finalSegments = coroutineScope {
+                cues.mapIndexed { idx, cue ->
+                    async(Dispatchers.Default) {
+                        val tokens = transcriptTokenizer.tokenize(cue.text, detectedLanguage)
+                        val tr = translations.getOrNull(idx)
+                        val base = TranscriptSegment(
+                            index = idx,
+                            startMs = cue.startMs,
+                            endMs = cue.endMs,
+                            originalText = cue.text,
+                            translatedText = tr?.text.orEmpty(),
+                            translationTier = tr?.tierUsed.orEmpty(),
+                            tokens = tokens
+                        )
+                        if (source is VideoSource.Sample) base
+                        else WordTimingCalculator.assignProportionalTimings(base, detectedLanguage)
+                    }
+                }.awaitAll()
             }
             var syncedAudioPath: String? = null
             var missingTtsVoice: StudyLanguage? = null
@@ -330,26 +351,32 @@ class PlayerViewModel(
                 syncedAudioPath = prepResult.syncedAudioPath
                 missingTtsVoice = prepResult.missingVoiceLanguage
 
-                if (syncedAudioPath != null && prepResult.lineInfos.size == baseSegments.size) {
-                    var cursor = 0L
-                    finalSegments = baseSegments.mapIndexed { idx, seg ->
-                        val info = prepResult.lineInfos[idx]
-                        val lineStart = cursor
-                        val lineEnd = cursor + info.durationMs
-                        val timedTokens = WordTimingCalculator.assignTimedTokensForLine(
-                            tokens = seg.tokens,
-                            segmentStartMs = lineStart,
-                            speechStartOffsetMs = info.speechStartMs,
-                            speechEndOffsetMs = info.speechEndMs,
-                            language = detectedLanguage
-                        )
-                        cursor = lineEnd + TtsAudioPrepManager.GAP_BETWEEN_LINES_MS
-                        seg.copy(
-                            startMs = lineStart,
-                            endMs = lineEnd,
-                            tokens = timedTokens,
-                            audioPath = syncedAudioPath
-                        )
+                if (syncedAudioPath != null && prepResult.lineInfos.size == finalSegments.size) {
+                    finalSegments = withContext(Dispatchers.Default) {
+                        var cursor = 0L
+                        finalSegments.mapIndexed { idx, seg ->
+                            val info = prepResult.lineInfos[idx]
+                            val lineStart = cursor
+                            val lineEnd = cursor + info.durationMs
+                            val timedTokens = WordTimingCalculator.assignTimedTokensForLine(
+                                tokens = seg.tokens,
+                                segmentStartMs = lineStart,
+                                speechStartOffsetMs = info.speechStartMs,
+                                speechEndOffsetMs = info.speechEndMs,
+                                language = detectedLanguage
+                            )
+                            cursor = lineEnd + TtsAudioPrepManager.GAP_BETWEEN_LINES_MS
+                            seg.copy(
+                                startMs = lineStart,
+                                endMs = lineEnd,
+                                tokens = timedTokens,
+                                audioPath = syncedAudioPath
+                            )
+                        }
+                    }
+                } else {
+                    finalSegments = withContext(Dispatchers.Default) {
+                        finalSegments.map { WordTimingCalculator.assignProportionalTimings(it, detectedLanguage) }
                     }
                 }
             }
@@ -394,6 +421,7 @@ class PlayerViewModel(
                 )
             )
         }.onFailure { err ->
+            if (err is CancellationException) throw err
             _uiState.value = _uiState.value.copy(
                 pipelineStage = PipelineStage.Error(
                     err.message ?: "We could not load captions for this video. Check your connection or attach a local subtitle file."
@@ -404,6 +432,7 @@ class PlayerViewModel(
 
     fun attachLocalSubtitleAndReload(uri: Uri) {
         val current = _uiState.value.source as? VideoSource.Local ?: return
+        loadJob?.cancel()
         val updated = current.copy(subtitleUri = uri.toString())
         _uiState.value = _uiState.value.copy(
             source = updated,
@@ -414,14 +443,15 @@ class PlayerViewModel(
                 detail = "Parsing timestamps and text"
             )
         )
-        viewModelScope.launch {
+        loadJob = viewModelScope.launch {
             runCaptionPipeline(updated)
         }
     }
 
     fun runVoskOfflineTranscription(language: StudyLanguage) {
         val localSource = _uiState.value.source as? VideoSource.Local ?: return
-        viewModelScope.launch {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             _uiState.value = _uiState.value.copy(
                 pipelineStage = PipelineStage.Loading(
                     message = "Preparing Vosk ${language.displayName} model",
@@ -453,6 +483,7 @@ class PlayerViewModel(
                 }
                 runCaptionPipeline(localSource, overrideCues = cues, overrideLang = language)
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 _uiState.value = _uiState.value.copy(
                     pipelineStage = PipelineStage.NeedsOfflineStt(
                         reason = err.message ?: "Offline transcription could not finish. Try another spoken language or attach an .srt file.",
@@ -464,7 +495,10 @@ class PlayerViewModel(
     }
 
     fun onPlaybackProgress(positionMs: Long, durationMs: Long, isPlaying: Boolean) {
-        val ready = _uiState.value.pipelineStage as? PipelineStage.Ready
+        _playbackPositionMs.value = positionMs
+
+        val current = _uiState.value
+        val ready = current.pipelineStage as? PipelineStage.Ready
         val offsetMs = preferences.value.captionSyncOffsetMs.toLong()
         val adjustedPos = (positionMs + offsetMs).coerceAtLeast(0L)
 
@@ -479,29 +513,48 @@ class PlayerViewModel(
             -1
         }
 
-        _uiState.value = _uiState.value.copy(
-            currentPositionMs = positionMs,
-            durationMs = if (durationMs > 0L) durationMs else _uiState.value.durationMs,
-            isPlaying = isPlaying,
-            activeSegmentIndex = activeIdx,
-            activeTokenIndex = activeTokenIdx
-        )
+        val resolvedDuration = if (durationMs > 0L) durationMs else current.durationMs
+        if (current.activeSegmentIndex != activeIdx ||
+            current.activeTokenIndex != activeTokenIdx ||
+            current.isPlaying != isPlaying ||
+            current.durationMs != resolvedDuration
+        ) {
+            _uiState.value = current.copy(
+                durationMs = resolvedDuration,
+                isPlaying = isPlaying,
+                activeSegmentIndex = activeIdx,
+                activeTokenIndex = activeTokenIdx
+            )
+        }
 
         val now = System.currentTimeMillis()
         val vid = currentVideoId.value
-        if (vid.isNotBlank() && now - lastPositionSavedAt > 4000L) {
+        if (vid.isNotBlank() && now - lastPositionSavedAt > 4000L && savePositionJob?.isActive != true) {
             lastPositionSavedAt = now
-            viewModelScope.launch(Dispatchers.IO) {
+            savePositionJob = viewModelScope.launch {
                 vocabularyRepository.updatePlaybackPosition(vid, positionMs)
             }
         }
     }
 
     private fun findActiveSegmentIndex(segments: List<TranscriptSegment>, positionMs: Long): Int {
-        val exact = segments.indexOfFirst { positionMs in it.startMs..it.endMs }
-        if (exact >= 0) return exact
-        val lastPassed = segments.indexOfLast { it.startMs <= positionMs }
-        return if (lastPassed >= 0) lastPassed else 0
+        if (segments.isEmpty()) return 0
+        var low = 0
+        var high = segments.lastIndex
+        var candidate = 0
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            val seg = segments[mid]
+            if (positionMs < seg.startMs) {
+                high = mid - 1
+            } else if (positionMs > seg.endMs) {
+                candidate = mid
+                low = mid + 1
+            } else {
+                return mid
+            }
+        }
+        return candidate
     }
 
     fun seekToSegment(index: Int) {
@@ -509,11 +562,11 @@ class PlayerViewModel(
         val clamped = index.coerceIn(0, ready.segments.lastIndex.coerceAtLeast(0))
         val target = ready.segments.getOrNull(clamped) ?: return
         val tokenIdx = WordTimingCalculator.findActiveTokenIndex(target.tokens, target.startMs)
+        _playbackPositionMs.value = target.startMs
         _uiState.value = _uiState.value.copy(
             activeSegmentIndex = clamped,
             activeTokenIndex = tokenIdx,
-            pendingSeekMs = target.startMs,
-            currentPositionMs = target.startMs
+            pendingSeekMs = target.startMs
         )
     }
 
@@ -535,9 +588,9 @@ class PlayerViewModel(
             WordTimingCalculator.findActiveTokenIndex(it.tokens, clamped)
         } ?: -1
 
+        _playbackPositionMs.value = clamped
         _uiState.value = _uiState.value.copy(
             pendingSeekMs = clamped,
-            currentPositionMs = clamped,
             activeSegmentIndex = activeIdx,
             activeTokenIndex = tokenIdx
         )
@@ -561,10 +614,10 @@ class PlayerViewModel(
         val ready = _uiState.value.pipelineStage as? PipelineStage.Ready ?: return
         val seg = ready.segments.getOrNull(_uiState.value.activeSegmentIndex) ?: return
         val tokenIdx = WordTimingCalculator.findActiveTokenIndex(seg.tokens, seg.startMs)
+        _playbackPositionMs.value = seg.startMs
         _uiState.value = _uiState.value.copy(
             activeTokenIndex = tokenIdx,
             pendingSeekMs = seg.startMs,
-            currentPositionMs = seg.startMs,
             requestedPlayState = true
         )
     }
@@ -584,6 +637,8 @@ class PlayerViewModel(
         val ready = _uiState.value.pipelineStage as? PipelineStage.Ready ?: return
         val autoPause = preferences.value.autoPauseOnWordTap
 
+        tokenLookupJob?.cancel()
+
         _uiState.value = _uiState.value.copy(
             requestedPlayState = if (autoPause && _uiState.value.isPlaying) false else null,
             inspectedToken = TokenInspectionState(
@@ -594,7 +649,7 @@ class PlayerViewModel(
             )
         )
 
-        viewModelScope.launch {
+        tokenLookupJob = viewModelScope.launch {
             val lookup = dictionaryRepository.lookupDetailed(
                 surface = token.surface,
                 lemma = token.lemma,
@@ -613,6 +668,7 @@ class PlayerViewModel(
     }
 
     fun dismissTokenSheet() {
+        tokenLookupJob?.cancel()
         _uiState.value = _uiState.value.copy(inspectedToken = null)
     }
 

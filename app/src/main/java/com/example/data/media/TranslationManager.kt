@@ -10,7 +10,13 @@ import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.TranslateRemoteModel
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.TranslatorOptions
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,6 +53,8 @@ class TranslationManager(
             RemoteModelManager.getInstance()
                 .getDownloadedModels(TranslateRemoteModel::class.java)
                 .awaitResult()
+        }.onFailure {
+            if (it is CancellationException) throw it
         }.getOrDefault(emptySet())
         _mlKitStatus.value = _mlKitStatus.value.copy(
             downloadedCodes = models.map { it.language }.toSet()
@@ -71,6 +79,13 @@ class TranslationManager(
                 progressMessage = "${language.displayName} offline model ready."
             )
         }.onFailure { err ->
+            if (err is CancellationException) {
+                _mlKitStatus.value = _mlKitStatus.value.copy(
+                    downloadingLanguage = null,
+                    progressMessage = "Model download cancelled."
+                )
+                throw err
+            }
             _mlKitStatus.value = _mlKitStatus.value.copy(
                 downloadingLanguage = null,
                 progressMessage = err.message ?: "Model download failed."
@@ -84,6 +99,8 @@ class TranslationManager(
         runCatching {
             RemoteModelManager.getInstance().deleteDownloadedModel(model).awaitResult()
             refreshDownloadedModels()
+        }.onFailure {
+            if (it is CancellationException) throw it
         }
     }
 
@@ -134,15 +151,7 @@ class TranslationManager(
         if (missingIndices.isNotEmpty()) {
             if (preferOnlineTier) {
                 onStatusUpdate("Translating online (Google GTX)...")
-                val remaining = mutableListOf<Int>()
-                for (idx in missingIndices) {
-                    val online = translateOnlineGtx(cues[idx].text, sourceLang)
-                    if (online != null) {
-                        results[idx] = TranslatedLine(online, "ONLINE_GTX")
-                    } else {
-                        remaining.add(idx)
-                    }
-                }
+                val remaining = translateOnlineBatch(cues, missingIndices, sourceLang, results)
                 if (remaining.isNotEmpty()) {
                     translateWithMlKitBatch(cues, remaining, sourceLang, results, onStatusUpdate)
                 }
@@ -215,30 +224,54 @@ class TranslationManager(
             )
             onStatusUpdate("Translating ${indices.size} captions offline...")
             for (idx in indices) {
+                currentCoroutineContext().ensureActive()
                 val translated = runCatching {
                     translator.translate(cues[idx].text).awaitResult()
+                }.onFailure {
+                    if (it is CancellationException) throw it
                 }.getOrDefault("")
                 if (translated.isNotBlank()) {
                     results[idx] = TranslatedLine(translated, "MLKIT")
                 }
             }
         } catch (err: Exception) {
+            if (err is CancellationException) throw err
             _mlKitStatus.value = _mlKitStatus.value.copy(
                 downloadingLanguage = null,
                 progressMessage = err.message ?: "Offline translation unavailable."
             )
             // Fallback attempt to GTX if ML Kit model download failed offline/unavailable
-            for (idx in indices) {
-                if (results[idx].text.isBlank()) {
-                    val gtx = translateOnlineGtx(cues[idx].text, sourceLang)
-                    if (!gtx.isNullOrBlank()) {
-                        results[idx] = TranslatedLine(gtx, "ONLINE_GTX")
-                    }
-                }
+            val missing = indices.filter { results[it].text.isBlank() }
+            if (missing.isNotEmpty()) {
+                translateOnlineBatch(cues, missing, sourceLang, results)
             }
         } finally {
             translator.close()
         }
+    }
+
+    private suspend fun translateOnlineBatch(
+        cues: List<RawCue>,
+        indices: List<Int>,
+        sourceLang: StudyLanguage,
+        results: MutableList<TranslatedLine>
+    ): List<Int> = coroutineScope {
+        val remaining = mutableListOf<Int>()
+        for (chunk in indices.chunked(4)) {
+            val batchResults = chunk.map { idx ->
+                async {
+                    idx to translateOnlineGtx(cues[idx].text, sourceLang)
+                }
+            }.awaitAll()
+            for ((idx, online) in batchResults) {
+                if (online != null) {
+                    results[idx] = TranslatedLine(online, "ONLINE_GTX")
+                } else {
+                    remaining.add(idx)
+                }
+            }
+        }
+        remaining
     }
 
     private fun translateOnlineGtx(text: String, sourceLang: StudyLanguage): String? {

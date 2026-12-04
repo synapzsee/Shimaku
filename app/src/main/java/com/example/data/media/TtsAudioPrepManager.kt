@@ -7,8 +7,10 @@ import android.speech.tts.UtteranceProgressListener
 import com.example.domain.model.StudyLanguage
 import com.example.domain.model.TranscriptSegment
 import com.example.domain.model.TranscriptToken
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -16,7 +18,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import java.io.ByteArrayOutputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -231,16 +233,16 @@ class TtsAudioPrepManager(
         language: StudyLanguage,
         lines: List<String>,
         onLineProgress: (completed: Int, total: Int) -> Unit
-    ): TtsPrepResult = prepMutex.withLock {
-        if (lines.isEmpty()) return TtsPrepResult()
+    ): TtsPrepResult = withContext(Dispatchers.IO) {
+        prepMutex.withLock {
+            if (lines.isEmpty()) return@withLock TtsPrepResult()
 
-        val lessonHash = sha256Short("${lessonId}_${language.code}_${lines.joinToString("|")}")
-        val lessonDir = File(cacheRoot, "${sanitizeFileName(lessonId)}_$lessonHash")
-        val combinedFile = File(lessonDir, "lesson_synced.wav")
-        val manifestFile = File(lessonDir, "manifest.json")
+            val lessonHash = sha256Short("${lessonId}_${language.code}_${lines.joinToString("|")}")
+            val lessonDir = File(cacheRoot, "${sanitizeFileName(lessonId)}_$lessonHash")
+            val combinedFile = File(lessonDir, "lesson_synced.wav")
+            val manifestFile = File(lessonDir, "manifest.json")
 
-        val cached = withContext(Dispatchers.IO) {
-            if (combinedFile.exists() && combinedFile.length() > 44L && manifestFile.exists()) {
+            val cached = if (combinedFile.exists() && combinedFile.length() > 44L && manifestFile.exists()) {
                 runCatching {
                     val manifest = json.decodeFromString<CachedLessonManifest>(manifestFile.readText())
                     if (manifest.lines.size == lines.size) {
@@ -252,90 +254,92 @@ class TtsAudioPrepManager(
                     } else null
                 }.getOrNull()
             } else null
-        }
-        if (cached != null) {
-            onLineProgress(lines.size, lines.size)
-            return cached
-        }
 
-        if (!awaitReady()) {
-            return TtsPrepResult(missingVoiceLanguage = language)
-        }
-
-        val locale = Locale.forLanguageTag(language.bcp47Tag)
-        val availability = withContext(Dispatchers.Main) {
-            tts?.isLanguageAvailable(locale) ?: TextToSpeech.LANG_NOT_SUPPORTED
-        }
-        if (availability == TextToSpeech.LANG_MISSING_DATA || availability == TextToSpeech.LANG_NOT_SUPPORTED) {
-            return TtsPrepResult(missingVoiceLanguage = language)
-        }
-
-        withContext(Dispatchers.IO) {
-            if (!lessonDir.exists()) lessonDir.mkdirs()
-        }
-
-        val perLineFiles = mutableListOf<File>()
-        val perLineInfos = mutableListOf<CachedLineInfo>()
-
-        val okAll = ttsMutex.withLock {
-            val engine = tts ?: return@withLock false
-            engine.language = locale
-            engine.setSpeechRate(1.0f)
-            engine.setPitch(1.0f)
-
-            for ((idx, text) in lines.withIndex()) {
-                val lineFile = File(lessonDir, "line_$idx.wav")
-                if (!lineFile.exists() || lineFile.length() <= 44L) {
-                    val uttId = "prep_${lessonHash}_$idx"
-                    val waiter = CompletableDeferred<Boolean>()
-                    utteranceWaiters[uttId] = waiter
-                    val code = engine.synthesizeToFile(text, Bundle(), lineFile, uttId)
-                    val synthOk = if (code == TextToSpeech.SUCCESS) {
-                        withTimeoutOrNull(8000L) { waiter.await() } == true
-                    } else {
-                        utteranceWaiters.remove(uttId)
-                        false
-                    }
-                    if (!synthOk || !lineFile.exists() || lineFile.length() <= 44L) {
-                        return@withLock false
-                    }
-                }
-                val parsed = withContext(Dispatchers.IO) { inspectWavBounds(lineFile) }
-                    ?: return@withLock false
-                perLineFiles.add(lineFile)
-                perLineInfos.add(parsed)
-                onLineProgress(idx + 1, lines.size)
+            if (cached != null) {
+                onLineProgress(lines.size, lines.size)
+                return@withLock cached
             }
-            true
-        }
 
-        if (!okAll || perLineFiles.size != lines.size) {
-            withContext(Dispatchers.IO) { lessonDir.deleteRecursively() }
-            return TtsPrepResult(missingVoiceLanguage = language)
-        }
+            if (!awaitReady()) {
+                return@withLock TtsPrepResult(missingVoiceLanguage = language)
+            }
 
-        val mergedOk = withContext(Dispatchers.IO) {
-            val ok = concatenateWavFilesWithGaps(perLineFiles, combinedFile, GAP_BETWEEN_LINES_MS)
-            if (ok) {
+            val locale = Locale.forLanguageTag(language.bcp47Tag)
+            val availability = withContext(Dispatchers.Main) {
+                tts?.isLanguageAvailable(locale) ?: TextToSpeech.LANG_NOT_SUPPORTED
+            }
+            if (availability == TextToSpeech.LANG_MISSING_DATA || availability == TextToSpeech.LANG_NOT_SUPPORTED) {
+                return@withLock TtsPrepResult(missingVoiceLanguage = language)
+            }
+
+            if (!lessonDir.exists()) lessonDir.mkdirs()
+
+            val parsedLines = ArrayList<Pair<WavPcmData, CachedLineInfo>>(lines.size)
+
+            val okAll = ttsMutex.withLock {
+                val engine = tts ?: return@withLock false
+                engine.language = locale
+                engine.setSpeechRate(1.0f)
+                engine.setPitch(1.0f)
+
+                for ((idx, text) in lines.withIndex()) {
+                    coroutineContext.ensureActive()
+                    val lineFile = File(lessonDir, "line_$idx.wav")
+                    if (!lineFile.exists() || lineFile.length() <= 44L) {
+                        val uttId = "prep_${lessonHash}_$idx"
+                        val waiter = CompletableDeferred<Boolean>()
+                        utteranceWaiters[uttId] = waiter
+                        val synthOk = try {
+                            val code = engine.synthesizeToFile(text, Bundle(), lineFile, uttId)
+                            if (code == TextToSpeech.SUCCESS) {
+                                withTimeoutOrNull(8000L) { waiter.await() } == true
+                            } else {
+                                false
+                            }
+                        } catch (cancel: CancellationException) {
+                            engine.stop()
+                            throw cancel
+                        } finally {
+                            utteranceWaiters.remove(uttId)
+                        }
+                        if (!synthOk || !lineFile.exists() || lineFile.length() <= 44L) {
+                            return@withLock false
+                        }
+                    }
+                    val parsed = readAndInspectWav(lineFile) ?: return@withLock false
+                    parsedLines.add(parsed)
+                    lineFile.delete()
+                    onLineProgress(idx + 1, lines.size)
+                }
+                true
+            }
+
+            if (!okAll || parsedLines.size != lines.size) {
+                lessonDir.deleteRecursively()
+                return@withLock TtsPrepResult(missingVoiceLanguage = language)
+            }
+
+            val perLineInfos = parsedLines.map { it.second }
+            val wavDataList = parsedLines.map { it.first }
+            val mergedOk = writeConcatenatedWavWithGaps(wavDataList, combinedFile, GAP_BETWEEN_LINES_MS)
+            if (mergedOk) {
                 val manifest = CachedLessonManifest(
                     languageCode = language.code,
                     lines = perLineInfos
                 )
                 manifestFile.writeText(json.encodeToString(manifest))
-                perLineFiles.forEach { it.delete() }
                 pruneOldCaches()
             }
-            ok
-        }
 
-        return if (mergedOk && combinedFile.exists()) {
-            TtsPrepResult(
-                syncedAudioPath = combinedFile.absolutePath,
-                lineInfos = perLineInfos,
-                missingVoiceLanguage = null
-            )
-        } else {
-            TtsPrepResult()
+            if (mergedOk && combinedFile.exists()) {
+                TtsPrepResult(
+                    syncedAudioPath = combinedFile.absolutePath,
+                    lineInfos = perLineInfos,
+                    missingVoiceLanguage = null
+                )
+            } else {
+                TtsPrepResult()
+            }
         }
     }
 
@@ -423,7 +427,7 @@ class TtsAudioPrepManager(
         return WavPcmData(sampleRate, channels, bitsPerSample, pcm)
     }
 
-    private fun inspectWavBounds(file: File): CachedLineInfo? {
+    private fun readAndInspectWav(file: File): Pair<WavPcmData, CachedLineInfo>? {
         val wav = readWavPcm(file) ?: return null
         val bytesPerFrame = wav.channels * (wav.bitsPerSample / 8)
         if (bytesPerFrame <= 0 || wav.sampleRate <= 0) return null
@@ -434,7 +438,7 @@ class TtsAudioPrepManager(
         val windowFrames = max(1, (wav.sampleRate * 10) / 1000)
         val totalWindows = totalFrames / windowFrames
         if (totalWindows <= 0) {
-            return CachedLineInfo(durationMs, 0L, durationMs)
+            return wav to CachedLineInfo(durationMs, 0L, durationMs)
         }
 
         val sampleBuf = ByteBuffer.wrap(wav.pcmBytes).order(ByteOrder.LITTLE_ENDIAN)
@@ -458,7 +462,7 @@ class TtsAudioPrepManager(
             }
         }
 
-        return if (firstActiveWindow in 0..lastActiveWindow) {
+        val info = if (firstActiveWindow in 0..lastActiveWindow) {
             val startMs = ((firstActiveWindow * 10L) - 15L).coerceAtLeast(0L)
             val endMs = (((lastActiveWindow + 1) * 10L) + 25L).coerceAtMost(durationMs)
             CachedLineInfo(
@@ -469,36 +473,33 @@ class TtsAudioPrepManager(
         } else {
             CachedLineInfo(durationMs, 0L, durationMs)
         }
+        return wav to info
     }
 
-    private fun concatenateWavFilesWithGaps(
-        inputs: List<File>,
+    private fun writeConcatenatedWavWithGaps(
+        parsed: List<WavPcmData>,
         output: File,
         gapMs: Long
     ): Boolean {
-        val parsed = inputs.map { readWavPcm(it) ?: return false }
         if (parsed.isEmpty()) return false
         val targetRate = parsed.first().sampleRate
         val targetChannels = parsed.first().channels
-        val pcmOut = ByteArrayOutputStream()
 
         val gapFrames = ((targetRate * gapMs) / 1000L).toInt().coerceAtLeast(0)
         val silenceBytes = ByteArray(gapFrames * targetChannels * 2)
-
+        val normalizedChunks = ArrayList<ByteArray>(parsed.size)
+        var dataSize = 0
         parsed.forEachIndexed { idx, wav ->
-            val normalizedPcm = normalizePcm(wav, targetRate, targetChannels)
-            pcmOut.write(normalizedPcm)
-            if (idx < parsed.lastIndex && silenceBytes.isNotEmpty()) {
-                pcmOut.write(silenceBytes)
-            }
+            val chunk = normalizePcm(wav, targetRate, targetChannels)
+            normalizedChunks.add(chunk)
+            dataSize += chunk.size
+            if (idx < parsed.lastIndex) dataSize += silenceBytes.size
         }
 
-        val combinedPcm = pcmOut.toByteArray()
-        val dataSize = combinedPcm.size
         val byteRate = targetRate * targetChannels * 2
         val blockAlign = (targetChannels * 2).toShort()
 
-        FileOutputStream(output).use { fos ->
+        BufferedOutputStream(FileOutputStream(output), 32 * 1024).use { bos ->
             val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
             header.put("RIFF".toByteArray(Charsets.US_ASCII))
             header.putInt(36 + dataSize)
@@ -513,8 +514,15 @@ class TtsAudioPrepManager(
             header.putShort(16.toShort())
             header.put("data".toByteArray(Charsets.US_ASCII))
             header.putInt(dataSize)
-            fos.write(header.array())
-            fos.write(combinedPcm)
+            bos.write(header.array())
+
+            normalizedChunks.forEachIndexed { idx, chunk ->
+                bos.write(chunk)
+                if (idx < normalizedChunks.lastIndex && silenceBytes.isNotEmpty()) {
+                    bos.write(silenceBytes)
+                }
+            }
+            bos.flush()
         }
         return true
     }

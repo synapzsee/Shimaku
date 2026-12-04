@@ -75,11 +75,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -92,6 +97,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -112,6 +118,7 @@ import com.pierfrancescosoffritti.androidyoutubeplayer.core.player.listeners.Abs
 import com.pierfrancescosoffritti.androidyoutubeplayer.core.player.options.IFramePlayerOptions
 import com.pierfrancescosoffritti.androidyoutubeplayer.core.player.views.YouTubePlayerView
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import java.io.File
 import kotlin.math.roundToInt
 
@@ -138,7 +145,8 @@ fun SampleVideoStage(
     val context = LocalContext.current
     val reduceMotion = LocalReduceMotion.current
 
-    var localPositionMs by remember(segments, syncedAudioPath) { mutableLongStateOf(0L) }
+    val positionRef = remember(segments, syncedAudioPath) { mutableLongStateOf(0L) }
+    var displaySecond by remember(segments, syncedAudioPath) { mutableLongStateOf(0L) }
     var isPlaying by remember(segments, syncedAudioPath) { mutableStateOf(true) }
     var isMuted by remember { mutableStateOf(false) }
 
@@ -168,7 +176,8 @@ fun SampleVideoStage(
                 override fun onIsPlayingChanged(playing: Boolean) {
                     isPlaying = playing
                     val pos = audioPlayer.currentPosition.coerceAtLeast(0L)
-                    localPositionMs = pos
+                    positionRef.longValue = pos
+                    displaySecond = pos / 1000L
                     onProgress(pos, totalDuration, playing)
                 }
 
@@ -176,7 +185,8 @@ fun SampleVideoStage(
                     if (playbackState == Player.STATE_ENDED) {
                         audioPlayer.seekTo(0L)
                         audioPlayer.pause()
-                        localPositionMs = 0L
+                        positionRef.longValue = 0L
+                        displaySecond = 0L
                         isPlaying = false
                         onProgress(0L, totalDuration, false)
                     }
@@ -198,15 +208,15 @@ fun SampleVideoStage(
         audioPlayer?.volume = if (isMuted) 0f else 1f
     }
 
-    // Tight 33ms frame clock synced to ExoPlayer's real audio position
+    // Tight 33ms clock only polls while ExoPlayer is actively playing; updates UI clock only once per second
     LaunchedEffect(audioPlayer, isPlaying, totalDuration) {
-        if (audioPlayer != null) {
+        if (audioPlayer != null && isPlaying) {
             while (true) {
                 val pos = audioPlayer.currentPosition.coerceAtLeast(0L)
-                localPositionMs = pos
-                if (audioPlayer.isPlaying) {
-                    onProgress(pos, totalDuration, true)
-                }
+                positionRef.longValue = pos
+                val sec = pos / 1000L
+                if (sec != displaySecond) displaySecond = sec
+                onProgress(pos, totalDuration, true)
                 delay(33L)
             }
         }
@@ -215,16 +225,19 @@ fun SampleVideoStage(
     // Fallback wall-clock timer when device lacks TTS voice pack for WAV synthesis
     var lastSpokenFallbackIdx by remember(segments) { mutableStateOf(-1) }
     LaunchedEffect(audioPlayer, isPlaying, totalDuration, segments, playbackSpeed) {
-        if (audioPlayer == null && segments.isNotEmpty()) {
-            while (isPlaying) {
+        if (audioPlayer == null && segments.isNotEmpty() && isPlaying) {
+            while (true) {
                 delay(50L)
                 val step = (50f * playbackSpeed).roundToInt().coerceAtLeast(10).toLong()
-                localPositionMs += step
-                if (localPositionMs >= totalDuration) {
-                    localPositionMs = 0L
+                var nextPos = positionRef.longValue + step
+                if (nextPos >= totalDuration) {
+                    nextPos = 0L
                     lastSpokenFallbackIdx = -1
                 }
-                onProgress(localPositionMs, totalDuration, true)
+                positionRef.longValue = nextPos
+                val sec = nextPos / 1000L
+                if (sec != displaySecond) displaySecond = sec
+                onProgress(nextPos, totalDuration, true)
             }
         }
     }
@@ -240,7 +253,8 @@ fun SampleVideoStage(
     LaunchedEffect(pendingSeekMs, audioPlayer) {
         val seek = pendingSeekMs ?: return@LaunchedEffect
         val clamped = seek.coerceIn(0L, totalDuration)
-        localPositionMs = clamped
+        positionRef.longValue = clamped
+        displaySecond = clamped / 1000L
         lastSpokenFallbackIdx = -1
         audioPlayer?.seekTo(clamped)
         onSeekConsumed()
@@ -261,22 +275,26 @@ fun SampleVideoStage(
         } else {
             isPlaying = req
             if (!req) lastSpokenFallbackIdx = -1
-            onProgress(localPositionMs, totalDuration, isPlaying)
+            onProgress(positionRef.longValue, totalDuration, isPlaying)
         }
         onPlayStateConsumed()
     }
 
-    val stageGradient = Brush.radialGradient(
-        colors = listOf(
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
-            MaterialTheme.colorScheme.surfaceContainerLowest
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val stageBg = MaterialTheme.colorScheme.surfaceContainerLowest
+    val stageGradient = remember(primaryColor, stageBg) {
+        Brush.radialGradient(
+            colors = listOf(
+                primaryColor.copy(alpha = 0.18f),
+                stageBg
+            )
         )
-    )
+    }
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+            .background(stageBg)
             .background(stageGradient)
     ) {
         Column(
@@ -306,44 +324,51 @@ fun SampleVideoStage(
                 label = "sample_caption_transition"
             ) { seg ->
                 if (seg != null) {
-                    val primaryColor = MaterialTheme.colorScheme.primary
                     val onSurfaceColor = MaterialTheme.colorScheme.onSurface
                     val activeHighlightBg = primaryColor.copy(alpha = 0.16f)
 
-                    val highlightedLine = buildAnnotatedString {
-                        if (seg.tokens.isEmpty()) {
-                            append(seg.originalText)
-                        } else {
-                            val addSpaces = language == StudyLanguage.FRENCH ||
-                                language == StudyLanguage.SPANISH ||
-                                language == StudyLanguage.GERMAN ||
-                                language == StudyLanguage.ENGLISH
-                            seg.tokens.forEachIndexed { idx, tok ->
-                                if (addSpaces && idx > 0 && !tok.isPunctuation) {
-                                    append(" ")
-                                }
-                                val isCurrentWord = idx == activeTokenIndex && !tok.isPunctuation
-                                val isPastWord = activeTokenIndex >= 0 && idx < activeTokenIndex && !tok.isPunctuation
-                                when {
-                                    isCurrentWord -> withStyle(
-                                        SpanStyle(
-                                            color = primaryColor,
-                                            background = activeHighlightBg,
-                                            fontWeight = FontWeight.ExtraBold
-                                        )
-                                    ) { append(tok.surface) }
-                                    isPastWord -> withStyle(
-                                        SpanStyle(
-                                            color = onSurfaceColor,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    ) { append(tok.surface) }
-                                    else -> withStyle(
-                                        SpanStyle(
-                                            color = onSurfaceColor.copy(alpha = if (activeTokenIndex >= 0) 0.72f else 0.96f),
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                    ) { append(tok.surface) }
+                    val highlightedLine = remember(
+                        seg,
+                        activeTokenIndex,
+                        language,
+                        primaryColor,
+                        onSurfaceColor
+                    ) {
+                        buildAnnotatedString {
+                            if (seg.tokens.isEmpty()) {
+                                append(seg.originalText)
+                            } else {
+                                val addSpaces = language == StudyLanguage.FRENCH ||
+                                    language == StudyLanguage.SPANISH ||
+                                    language == StudyLanguage.GERMAN ||
+                                    language == StudyLanguage.ENGLISH
+                                seg.tokens.forEachIndexed { idx, tok ->
+                                    if (addSpaces && idx > 0 && !tok.isPunctuation) {
+                                        append(" ")
+                                    }
+                                    val isCurrentWord = idx == activeTokenIndex && !tok.isPunctuation
+                                    val isPastWord = activeTokenIndex >= 0 && idx < activeTokenIndex && !tok.isPunctuation
+                                    when {
+                                        isCurrentWord -> withStyle(
+                                            SpanStyle(
+                                                color = primaryColor,
+                                                background = activeHighlightBg,
+                                                fontWeight = FontWeight.ExtraBold
+                                            )
+                                        ) { append(tok.surface) }
+                                        isPastWord -> withStyle(
+                                            SpanStyle(
+                                                color = onSurfaceColor,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        ) { append(tok.surface) }
+                                        else -> withStyle(
+                                            SpanStyle(
+                                                color = onSurfaceColor.copy(alpha = if (activeTokenIndex >= 0) 0.72f else 0.96f),
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        ) { append(tok.surface) }
+                                    }
                                 }
                             }
                         }
@@ -399,7 +424,7 @@ fun SampleVideoStage(
                                 if (audioPlayer.isPlaying) audioPlayer.pause() else audioPlayer.play()
                             } else {
                                 isPlaying = !isPlaying
-                                onProgress(localPositionMs, totalDuration, isPlaying)
+                                onProgress(positionRef.longValue, totalDuration, isPlaying)
                             }
                         },
                         interactionSource = playInteraction,
@@ -467,7 +492,7 @@ fun SampleVideoStage(
                 }
 
                 Text(
-                    text = "${formatTimestampMs(localPositionMs)} / ${formatTimestampMs(totalDuration)}",
+                    text = "${formatTimestampMs(displaySecond * 1000L)} / ${formatTimestampMs(totalDuration)}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -485,27 +510,35 @@ private fun formatSpeedLabel(speed: Float): String = when {
 @Composable
 private fun AnimatedAudioBars(isActive: Boolean) {
     val reduceMotion = LocalReduceMotion.current
-    val transition = rememberInfiniteTransition(label = "bars")
-    val bar1 by transition.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(420), RepeatMode.Reverse),
-        label = "b1"
-    )
-    val bar2 by transition.animateFloat(
-        initialValue = 0.9f,
-        targetValue = 0.3f,
-        animationSpec = infiniteRepeatable(tween(340), RepeatMode.Reverse),
-        label = "b2"
-    )
-    val bar3 by transition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 0.95f,
-        animationSpec = infiniteRepeatable(tween(500), RepeatMode.Reverse),
-        label = "b3"
-    )
+    if (isActive && !reduceMotion) {
+        val transition = rememberInfiniteTransition(label = "bars")
+        val bar1 by transition.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(420), RepeatMode.Reverse),
+            label = "b1"
+        )
+        val bar2 by transition.animateFloat(
+            initialValue = 0.9f,
+            targetValue = 0.3f,
+            animationSpec = infiniteRepeatable(tween(340), RepeatMode.Reverse),
+            label = "b2"
+        )
+        val bar3 by transition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 0.95f,
+            animationSpec = infiniteRepeatable(tween(500), RepeatMode.Reverse),
+            label = "b3"
+        )
+        AudioBarsRow(listOf(bar1, bar2, bar3))
+    } else {
+        val staticHeights = if (isActive) listOf(0.8f, 0.55f, 0.75f) else listOf(0.3f, 0.3f, 0.3f)
+        AudioBarsRow(staticHeights)
+    }
+}
 
-    val heights = if (isActive && !reduceMotion) listOf(bar1, bar2, bar3) else if (isActive) listOf(0.8f, 0.55f, 0.75f) else listOf(0.3f, 0.3f, 0.3f)
+@Composable
+private fun AudioBarsRow(heights: List<Float>) {
     Row(
         horizontalArrangement = Arrangement.spacedBy(3.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -683,23 +716,19 @@ fun LocalVideoPane(
 
 @Composable
 fun ThinVideoScrubber(
-    positionMs: Long,
+    positionMsFlow: StateFlow<Long>,
     durationMs: Long,
     onSeekTo: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val extendedColors = LocalShimakuExtendedColors.current
     val reduceMotion = LocalReduceMotion.current
+    val positionMsState = positionMsFlow.collectAsStateWithLifecycle()
 
     var isDragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(0f) }
+    var trackWidthPx by remember { mutableFloatStateOf(0f) }
 
-    val liveFraction = if (durationMs > 0L) {
-        (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-    } else 0f
-    val displayFraction = if (isDragging) dragFraction else liveFraction
-
-    // 12% horizontal stretch on moving scrubber thumb (Squash & Stretch + Don't tween while held)
     val thumbStretchX by animateFloatAsState(
         targetValue = if (!reduceMotion && isDragging) 1f + ShimakuMotion.KNOB_STRETCH_FACTOR else 1f,
         animationSpec = if (isDragging || reduceMotion) snap() else ShimakuMotion.enterTween(160),
@@ -711,10 +740,42 @@ fun ThinVideoScrubber(
         label = "scrubber_thumb_squash"
     )
 
-    BoxWithConstraints(
+    val trackBg = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.7f)
+    val activeColor = extendedColors.scrubberColor
+    val thumbWidthPx = with(LocalDensity.current) { 14.dp.toPx() }
+
+    val fractionProvider: () -> Float = {
+        if (isDragging) {
+            dragFraction
+        } else if (durationMs > 0L) {
+            (positionMsState.value.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+    }
+
+    Box(
         modifier = modifier
             .fillMaxWidth()
             .height(20.dp)
+            .onSizeChanged { trackWidthPx = it.width.toFloat() }
+            .drawBehind {
+                val trackHeightPx = 4.dp.toPx()
+                val topY = size.height - trackHeightPx
+                drawRect(
+                    color = trackBg,
+                    topLeft = Offset(0f, topY),
+                    size = Size(size.width, trackHeightPx)
+                )
+                val frac = fractionProvider()
+                if (frac > 0f) {
+                    drawRect(
+                        color = activeColor,
+                        topLeft = Offset(0f, topY),
+                        size = Size(size.width * frac, trackHeightPx)
+                    )
+                }
+            }
             .pointerInput(durationMs) {
                 detectTapGestures { offset ->
                     if (durationMs > 0L && size.width > 0) {
@@ -748,32 +809,16 @@ fun ThinVideoScrubber(
     ) {
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .height(4.dp)
-                .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.7f))
-        )
-        Box(
-            modifier = Modifier
-                .fillMaxWidth(displayFraction)
-                .height(4.dp)
-                .background(extendedColors.scrubberColor)
-        )
-
-        val thumbWidthPx = with(androidx.compose.ui.platform.LocalDensity.current) { 14.dp.toPx() }
-        val maxOffsetPx = (constraints.maxWidth.toFloat() - thumbWidthPx).coerceAtLeast(0f)
-        val thumbOffsetX = (maxOffsetPx * displayFraction).roundToInt()
-
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .offset { IntOffset(thumbOffsetX, -2) }
                 .size(width = 14.dp, height = 8.dp)
                 .graphicsLayer {
+                    val maxOffset = (trackWidthPx - thumbWidthPx).coerceAtLeast(0f)
+                    translationX = maxOffset * fractionProvider()
+                    translationY = -2f
                     scaleX = thumbStretchX
                     scaleY = thumbSquashY
                 }
                 .clip(CircleShape)
-                .background(extendedColors.scrubberColor)
+                .background(activeColor)
         )
     }
 }

@@ -14,14 +14,20 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.local.AppDatabase
+import com.example.data.local.entity.SavedWordEntity
 import com.example.data.media.CaptionExtractor
+import com.example.data.media.LanguageDetector
 import com.example.data.media.WordTimingCalculator
 import com.example.data.preferences.LearningAidMode
+import com.example.data.repository.VocabularyRepository
 import com.example.domain.model.DictionaryLookupResult
 import com.example.domain.model.StudyLanguage
 import com.example.domain.model.TranscriptSegment
 import com.example.domain.model.TranscriptToken
+import kotlinx.coroutines.runBlocking
 import com.example.ui.components.MinimalTranscriptRail
 import com.example.ui.components.PlayerThumbDock
 import com.example.ui.components.SampleVideoStage
@@ -350,5 +356,47 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("test_stretch_switch").assertIsDisplayed().performClick()
         composeTestRule.waitForIdle()
         assertTrue(finalChecked)
+    }
+
+    @Test
+    fun `vocabulary repository persists words and builds escaped anki csv safely`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val repo = VocabularyRepository(
+                savedWordDao = db.savedWordDao(),
+                bookmarkedSentenceDao = db.bookmarkedSentenceDao(),
+                videoHistoryDao = db.videoHistoryDao()
+            )
+            val word = SavedWordEntity(
+                word = "電車",
+                lemma = "電車",
+                reading = "でんしゃ",
+                romanization = "densha",
+                partOfSpeech = "NOUN",
+                definition = "train; electric \"rail\"",
+                sourceSentence = "電車に乗ります。",
+                sourceTranslation = "I take the train.",
+                videoId = "sample_1",
+                language = "ja"
+            )
+            repo.saveWord(word)
+            val csv = repo.buildAnkiCsv(listOf(word))
+            assertTrue(csv.contains("Front,Reading,Romanization,PartOfSpeech,Definition,Sentence,Translation,Language"))
+            assertTrue(csv.contains("\"電車\""))
+            assertTrue(csv.contains("\"train; electric \"\"rail\"\"\""))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `language detector identifies japanese and chinese scripts via coroutines`() = runBlocking {
+        val detector = LanguageDetector()
+        assertEquals(StudyLanguage.JAPANESE, detector.detectLanguage("東京駅で電車に乗ります。"))
+        assertEquals(StudyLanguage.CHINESE, detector.detectLanguage("今天早上我去图书馆学习中文。"))
+        assertEquals(StudyLanguage.KOREAN, detector.detectLanguage("오늘 아침에 한국어를 공부해요."))
     }
 }

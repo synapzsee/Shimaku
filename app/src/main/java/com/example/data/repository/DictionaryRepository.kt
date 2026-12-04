@@ -16,7 +16,9 @@ import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.TranslatorOptions
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -115,14 +117,15 @@ class DictionaryRepository(
         loaded
     }
 
-    suspend fun lookupShortGloss(lemma: String, surface: String, language: StudyLanguage): String {
-        ensureStarterSeeded()
-        val langCode = language.code
-        val entries = dictionaryDao.findExact(langCode, lemma)
-            .ifEmpty { if (surface != lemma) dictionaryDao.findExact(langCode, surface) else emptyList() }
-        val first = entries.firstOrNull()?.glosses ?: return ""
-        return first.substringBefore(";").substringBefore(",").trim().take(24)
-    }
+    suspend fun lookupShortGloss(lemma: String, surface: String, language: StudyLanguage): String =
+        withContext(Dispatchers.IO) {
+            ensureStarterSeeded()
+            val langCode = language.code
+            val entries = dictionaryDao.findExact(langCode, lemma)
+                .ifEmpty { if (surface != lemma) dictionaryDao.findExact(langCode, surface) else emptyList() }
+            val first = entries.firstOrNull()?.glosses ?: return@withContext ""
+            first.substringBefore(";").substringBefore(",").trim().take(24)
+        }
 
     suspend fun lookupDetailed(
         surface: String,
@@ -141,6 +144,7 @@ class DictionaryRepository(
             if (isEmpty() && lemma.length >= 2) {
                 val safeFts = lemma.replace("\"", "")
                 runCatching { dictionaryDao.searchFts(langCode, "\"$safeFts*\"") }
+                    .onFailure { if (it is CancellationException) throw it }
                     .onSuccess { addAll(it) }
             }
         }.distinctBy { it.id }
@@ -191,6 +195,8 @@ class DictionaryRepository(
             } finally {
                 translator.close()
             }
+        }.onFailure {
+            if (it is CancellationException) throw it
         }.getOrDefault("")
     }
 
@@ -223,6 +229,15 @@ class DictionaryRepository(
             )
             inserted
         }.onFailure { err ->
+            if (err is CancellationException) {
+                _packStatus.value = _packStatus.value.copy(
+                    isDownloading = false,
+                    activeLanguage = null,
+                    progress = 0f,
+                    statusMessage = "Dictionary download cancelled."
+                )
+                throw err
+            }
             _packStatus.value = _packStatus.value.copy(
                 isDownloading = false,
                 activeLanguage = null,
@@ -432,7 +447,10 @@ class DictionaryRepository(
                     )
                     return parseCedictStream(stream)
                 }
-            }.onFailure { lastError = it }
+            }.onFailure {
+                if (it is CancellationException) throw it
+                lastError = it
+            }
         }
         throw (lastError ?: IllegalStateException("Unable to download CC-CEDICT"))
     }

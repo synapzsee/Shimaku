@@ -9,14 +9,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 
 class TranscriptTokenizer(
     private val dictionaryRepository: DictionaryRepository
 ) {
     private val kuromojiMutex = Mutex()
+    private val glossCache = ConcurrentHashMap<String, String>()
 
     @Volatile
     private var kuromojiTokenizer: Tokenizer? = null
+
+    private companion object {
+        val LATIN_TOKEN_REGEX = Regex("""(?:[lLdDqQjJcCsSnNmMtT][uU]?['’])|[\p{L}\p{N}]+(?:[-'’][\p{L}\p{N}]+)*|[^\s\p{L}\p{N}]""")
+        val KOREAN_TOKEN_REGEX = Regex("""[\p{L}\p{N}]+|[^\s\p{L}\p{N}]""")
+    }
 
     private suspend fun getKuromoji(): Tokenizer {
         kuromojiTokenizer?.let { return it }
@@ -25,8 +32,27 @@ class TranscriptTokenizer(
         }
     }
 
+    private suspend fun cachedGloss(lemma: String, surface: String, language: StudyLanguage): String {
+        val key = "${language.code}|$lemma|$surface"
+        glossCache[key]?.let { return it }
+        val lookedUp = dictionaryRepository.lookupShortGloss(lemma, surface, language)
+        if (glossCache.size < 2048) {
+            glossCache[key] = lookedUp
+        }
+        return lookedUp
+    }
+
+    suspend fun prewarm(language: StudyLanguage) = withContext(Dispatchers.IO) {
+        dictionaryRepository.ensureStarterSeeded()
+        when (language) {
+            StudyLanguage.JAPANESE -> getKuromoji()
+            StudyLanguage.CHINESE -> dictionaryRepository.getChineseVocabularyMap()
+            else -> Unit
+        }
+    }
+
     suspend fun tokenize(text: String, language: StudyLanguage): List<TranscriptToken> =
-        withContext(Dispatchers.IO) {
+        withContext(Dispatchers.Default) {
             dictionaryRepository.ensureStarterSeeded()
             when (language) {
                 StudyLanguage.JAPANESE -> tokenizeJapanese(text)
@@ -69,7 +95,7 @@ class TranscriptTokenizer(
                 if (katakanaReading.isNotEmpty()) katakanaReading else surface
             )
             val pos = mapJapanesePos(tok.partOfSpeechLevel1)
-            val gloss = dictionaryRepository.lookupShortGloss(base, surface, StudyLanguage.JAPANESE)
+            val gloss = cachedGloss(base, surface, StudyLanguage.JAPANESE)
 
             result.add(
                 TranscriptToken(
@@ -134,7 +160,7 @@ class TranscriptTokenizer(
                 // Single char or ASCII run
                 if (ch.code in 0x4E00..0x9FFF) {
                     val single = ch.toString()
-                    val gloss = dictionaryRepository.lookupShortGloss(single, single, StudyLanguage.CHINESE)
+                    val gloss = cachedGloss(single, single, StudyLanguage.CHINESE)
                     result.add(
                         TranscriptToken(
                             surface = single,
@@ -160,11 +186,9 @@ class TranscriptTokenizer(
     }
 
     private suspend fun tokenizeLatinScript(text: String, language: StudyLanguage): List<TranscriptToken> {
-        // Apostrophe-aware tokenizer preserving French elisions (l', d', qu', j', c', s', n', m', t')
-        val tokenRegex = Regex("""(?:[lLdDqQjJcCsSnNmMtT][uU]?['’])|[\p{L}\p{N}]+(?:[-'’][\p{L}\p{N}]+)*|[^\s\p{L}\p{N}]""")
         val tokens = mutableListOf<TranscriptToken>()
 
-        for (match in tokenRegex.findAll(text)) {
+        for (match in LATIN_TOKEN_REGEX.findAll(text)) {
             val surface = match.value
             val isPunct = surface.all { !it.isLetterOrDigit() }
             if (isPunct) {
@@ -178,7 +202,7 @@ class TranscriptTokenizer(
                 StudyLanguage.SPANISH -> lemmatizeSpanish(normalized)
                 else -> normalized
             }
-            val gloss = dictionaryRepository.lookupShortGloss(lemma, normalized, language)
+            val gloss = cachedGloss(lemma, normalized, language)
             tokens.add(
                 TranscriptToken(
                     surface = surface,
@@ -194,15 +218,14 @@ class TranscriptTokenizer(
     }
 
     private suspend fun tokenizeKorean(text: String): List<TranscriptToken> {
-        val tokenRegex = Regex("""[\p{L}\p{N}]+|[^\s\p{L}\p{N}]""")
         val tokens = mutableListOf<TranscriptToken>()
-        for (match in tokenRegex.findAll(text)) {
+        for (match in KOREAN_TOKEN_REGEX.findAll(text)) {
             val surface = match.value
             val isPunct = surface.all { !it.isLetterOrDigit() }
             if (isPunct) {
                 tokens.add(TranscriptToken(surface = surface, lemma = surface, isPunctuation = true))
             } else {
-                val gloss = dictionaryRepository.lookupShortGloss(surface, surface, StudyLanguage.KOREAN)
+                val gloss = cachedGloss(surface, surface, StudyLanguage.KOREAN)
                 tokens.add(TranscriptToken(surface = surface, lemma = surface, shortGloss = gloss))
             }
         }

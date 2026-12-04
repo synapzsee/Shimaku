@@ -6,7 +6,9 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import com.example.domain.model.StudyLanguage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -77,10 +79,10 @@ class VoskTranscriber(
         )
     )
 
-    private val _state = MutableStateFlow(VoskUiState(installedLanguages = scanInstalled()))
+    private val _state = MutableStateFlow(VoskUiState())
     val state: StateFlow<VoskUiState> = _state.asStateFlow()
 
-    fun refreshInstalled() {
+    suspend fun refreshInstalled() = withContext(Dispatchers.IO) {
         _state.value = _state.value.copy(installedLanguages = scanInstalled())
     }
 
@@ -114,6 +116,7 @@ class VoskTranscriber(
                     FileOutputStream(zipFile).use { output ->
                         val buffer = ByteArray(16 * 1024)
                         while (true) {
+                            coroutineContext.ensureActive()
                             val n = input.read(buffer)
                             if (n <= 0) break
                             output.write(buffer, 0, n)
@@ -141,6 +144,14 @@ class VoskTranscriber(
                 statusMessage = "${language.displayName} offline speech model ready."
             )
         }.onFailure { err ->
+            if (err is CancellationException) {
+                _state.value = _state.value.copy(
+                    downloadingLanguage = null,
+                    progress = 0f,
+                    statusMessage = "Model download cancelled."
+                )
+                throw err
+            }
             _state.value = _state.value.copy(
                 downloadingLanguage = null,
                 progress = 0f,
@@ -180,6 +191,7 @@ class VoskTranscriber(
                 val chunkSize = 4096
                 var offset = 0
                 while (offset < pcm16k.size) {
+                    coroutineContext.ensureActive()
                     val len = minOf(chunkSize, pcm16k.size - offset)
                     if (recognizer.acceptWaveForm(pcm16k.copyOfRange(offset, offset + len), len)) {
                         parseVoskJsonToCues(recognizer.result, cues)

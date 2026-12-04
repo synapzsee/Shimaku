@@ -90,7 +90,7 @@ class SavedWordsViewModel(
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "shimaku_saved")
     }
 
-    fun buildAnkiCsv(): String {
+    suspend fun buildAnkiCsv(): String {
         return vocabularyRepository.buildAnkiCsv(savedWords.value)
     }
 

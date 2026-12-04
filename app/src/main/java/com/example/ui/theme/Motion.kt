@@ -117,13 +117,15 @@ fun Modifier.staggeredRowReveal(
     offsetY: Dp = 10.dp
 ): Modifier = composed {
     val reduceMotion = LocalReduceMotion.current
-    val progress = remember(index) { Animatable(if (reduceMotion) 1f else 0f) }
+    if (reduceMotion || index >= maxStaggerItems) {
+        return@composed this
+    }
+    var hasRevealed by remember(index) { mutableStateOf(false) }
+    val progress = remember(index) { Animatable(if (hasRevealed) 1f else 0f) }
 
-    LaunchedEffect(index, reduceMotion) {
-        if (reduceMotion) {
-            progress.snapTo(1f)
-        } else {
-            val delay = min(index, maxStaggerItems) * ShimakuMotion.STAGGER_ROW_MS
+    LaunchedEffect(index) {
+        if (!hasRevealed) {
+            val delay = index * ShimakuMotion.STAGGER_ROW_MS
             progress.animateTo(
                 targetValue = 1f,
                 animationSpec = ShimakuMotion.enterTween(
@@ -131,13 +133,18 @@ fun Modifier.staggeredRowReveal(
                     delayMs = delay
                 )
             )
+            hasRevealed = true
         }
     }
 
     val p = progress.value
-    this.graphicsLayer {
-        alpha = p
-        translationY = (1f - p) * offsetY.toPx()
+    if (p >= 0.999f) {
+        this
+    } else {
+        this.graphicsLayer {
+            alpha = p
+            translationY = (1f - p) * offsetY.toPx()
+        }
     }
 }
 
